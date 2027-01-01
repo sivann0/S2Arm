@@ -1,0 +1,604 @@
+diff --git a/macos/front_mac.m b/macos/front_mac.m
+index bf78fb328..be6f355ac 100644
+--- a/macos/front_mac.m
++++ b/macos/front_mac.m
+@@ -740,6 +740,8 @@ static void sample_home_quit(GCExtendedGamepad *pad) {
+ @interface S2ARumbler : NSObject {
+ @public
+     GCController *device;
++    uint64_t usbProEntry;
++    BOOL checkedUSBPro;
+     // 一路或两路（ios/haptic_retry.h s2a_hp_split）：手柄同时支持 LeftHandle / RightHandle 就左右各一个引擎（[0] 左、[1] 右），否则 [0] 两侧合成一路
+     int split;                          // -1 = 还没看过这只手柄，0 = 合成一路，1 = 左右两路
+     GCHapticsLocality side[2];          // 分两路时左 / 右用的 locality（s2a_hp_sides：LeftHandle / RightHandle，或分体手柄的 JoyCon (L) / (R)）
+@@ -867,12 +869,42 @@ static BOOL rumbler_channel(S2ARumbler *r, int k, GCHapticsLocality locality, fl
+     }
+     return YES;
+ }
++// Super Nova 接收器在 macOS 27.3 报支持 CoreHaptics，播放器成功但无体感。
++// 仅显式选择 USB Pro 时使用同一物理设备的报告 0x10。设备身份按本次连接缓存。
++static uint64_t preferred_usb_pro(GCController *device) {
++    const char *opt = getenv("S2A_USB_PRO_RUMBLE");
++    if (!opt || strcmp(opt, "1") || gen1_rumble_mask(device) != 4) return 0;
++    uint64_t entry = pro_registry_id_fn(device);
++    if (!entry) return 0;
++    io_service_t node = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(entry));
++    if (!node) return 0;
++    id transport = CFBridgingRelease(IORegistryEntryCreateCFProperty(node, CFSTR("Transport"), kCFAllocatorDefault, 0));
++    IOObjectRelease(node);
++    return [transport isEqual:@"USB"] ? entry : 0;
++}
+ static void rumbler_play(S2ARumbler *r, s2a_pad_vibration pair[2]) {
+     if (!r) return;
+-    if (!r->device.haptics) {   // 一代任天堂手柄：macOS 不给 haptics，走 HID（#520 E：每位玩家的手柄都要能震）；HID 那边本来就分左右
++    if (!r->checkedUSBPro) {
++        r->usbProEntry = preferred_usb_pro(r->device);
++        r->checkedUSBPro = YES;
++    }
++    if (r->usbProEntry && s2a_joycon_rumble(4, r->usbProEntry, pair, rumble_scale())) {
++        rumbler_stop(r);
++        return;
++    }
++    if (!r->device.haptics) {
+         int mask = gen1_rumble_mask(r->device);
+-        if (mask) { s2a_joycon_rumble(mask, pair); return; }
+-        if (s2a_mac_hid_pad_rumble(r->device.vendorName.UTF8String, pair)) return;
++        uint64_t entry = mask == 4 ? pro_registry_id_fn(r->device) : 0;
++        // 系统类别 Switch Pro Controller 不能确定 VID/PID。两条 HID 路都要定位同一只；
++        // 只有系统端唯一且没有物理 ID 时，才允许按唯一的 HID Pro 补匹配。
++        BOOL singlePro = mask == 4 && !entry;
++        if (singlePro) {
++            for (GCController *other in GCController.controllers)
++                if (other != r->device && gen1_rumble_mask(other) == 4) return;
++        }
++        if (mask && !r->usbProEntry && s2a_joycon_rumble(mask, entry, pair, 0)) return;
++        if (mask && mask != 4) return;   // 左右 Joy-Con 不转给 Pro
++        if (s2a_mac_hid_pad_rumble(r->device.vendorName.UTF8String, entry, singlePro, pair)) return;
+         rumbler_stop(r); return;
+     }
+     if (r->split < 0) {
+@@ -2308,6 +2340,61 @@ static void mouse_capture_hint(void) {
+         show = nil; };
+     dispatch_async(dispatch_get_main_queue(), show);
+ }
++// USB Pro 单独保存，不改动系统手柄的震动设置。
++static NSString *const NSRumbleKey = @"S2AUSBProPercent";
++@interface S2AUSBProControl : NSView
++@end
++@implementation S2AUSBProControl {
++    NSSlider *_slider;
++    NSTextField *_value;
++    NSStepper *_step;
++}
++- (instancetype)init {
++    if (!(self = [super initWithFrame:NSMakeRect(0, 0, 300, 74)])) return nil;
++    NSString *label = @"NS 震动强度";
++    NSTextField *title = [NSTextField labelWithString:label];
++    title.frame = NSMakeRect(19, 42, 152, 20);
++    title.font = [NSFont systemFontOfSize:14 weight:NSFontWeightMedium];
++    [self addSubview:title];
++    _value = [NSTextField labelWithString:@""];
++    _value.frame = NSMakeRect(188, 42, 66, 20);
++    _value.font = [NSFont monospacedDigitSystemFontOfSize:14 weight:NSFontWeightSemibold];
++    _value.alignment = NSTextAlignmentRight;
++    [self addSubview:_value];
++    _slider = [NSSlider sliderWithValue:25 minValue:0 maxValue:100 target:self action:@selector(adjust:)];
++    _slider.frame = NSMakeRect(17, 10, 266, 26);
++    _slider.continuous = YES;
++    _slider.accessibilityLabel = label;
++    [self addSubview:_slider];
++    _step = [[NSStepper alloc] initWithFrame:NSMakeRect(260, 39, 19, 27)];
++    _step.minValue = 0; _step.maxValue = 100; _step.increment = 1; _step.valueWraps = NO;
++    _step.target = self; _step.action = @selector(adjust:);
++    _step.accessibilityLabel = @"微调 NS 震动强度";
++    [self addSubview:_step];
++    NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:NSRumbleKey];
++    int value = saved ? saved.intValue : 25;
++    const char *raw = getenv("S2A_USB_PRO_RUMBLE_PERCENT");
++    if (raw && *raw) {
++        char *end;
++        long n = strtol(raw, &end, 10);
++        if (!*end && n >= 0 && n <= 100) value = (int)n;
++    }
++    [self displayPercent:(value >= 0 && value <= 100) ? value : 25];
++    return self;
++}
++- (void)displayPercent:(int)value {
++    _slider.intValue = _step.intValue = value;
++    _value.stringValue = [NSString stringWithFormat:@"%d%%", value];
++    s2a_usb_pro_set_percent(value);
++}
++- (void)adjust:(NSControl *)sender {
++    int n = (int)lround(sender.doubleValue);
++    [self displayPercent:n];
++    [NSUserDefaults.standardUserDefaults setInteger:n forKey:NSRumbleKey];
++    fprintf(stderr, "[输入] NS USB Pro 强度 %d%%\n", n);
++}
++@end
++
+ @implementation S2AMacDelegate
+ - (void)connectNS2:(id)sender {
+     self.ns2ReconnectPending = YES;
+@@ -2613,6 +2700,14 @@ void s2a_front_run(void (*guest_main)(void)) {
+         [application addItemWithTitle:@"Quit S2Arm Game" action:@selector(terminate:) keyEquivalent:@"q"];
+         root.submenu = application;
+         NSMenuItem *inputRoot = [NSMenuItem new]; NSMenu *inputMenu = [[NSMenu alloc] initWithTitle:@"输入"];
++        const char *usbMode = getenv("S2A_USB_PRO_RUMBLE");
++        if (usbMode && !strcmp(usbMode, "1")) {
++            NSMenuItem *level = [NSMenuItem new];
++            level.title = @"NS 震动强度";
++            level.view = [S2AUSBProControl new];
++            [inputMenu addItem:level];
++            [inputMenu addItem:NSMenuItem.separatorItem];
++        }
+         NSMenuItem *hint = [inputMenu addItemWithTitle:@"点击画面锁定鼠标视角；Esc 释放" action:NULL keyEquivalent:@""]; hint.enabled = NO;
+         [inputMenu addItem:NSMenuItem.separatorItem];
+         delegate.controllerStatus = [inputMenu addItemWithTitle:@"Switch 2 Pro：未连接" action:NULL keyEquivalent:@""];
+diff --git a/macos/hid_generic.h b/macos/hid_generic.h
+index 456368bcd..b1e099f01 100644
+--- a/macos/hid_generic.h
++++ b/macos/hid_generic.h
+@@ -79,6 +79,27 @@ static inline void s2a_hidg_sticks(const s2a_hidg *h, int16_t s[4]) {
+ 
+ // 走 Switch Pro 协议那一支（hid_pad.m 切 0x30 完整报告、体感）：名字带「Pro Controller」，大小写不敏感
+ static inline int s2a_hidg_is_pro(const char *name) { return name && strcasestr(name, "Pro Controller") != NULL; }
++// 震动按物理设备定位，已知 ID 时不能因为同名而换到另一只。没有 ID 才认唯一同名；
++// 系统只报 Switch Pro 类别、厂商名不同的情况，要求系统端和 HID 端都只有一个候选。
++typedef struct { const char *name; uint64_t entry; } s2a_hidg_pro_device;
++static inline int s2a_hidg_rumble_target(const s2a_hidg_pro_device *pads, int count, const char *name,
++                                         uint64_t entry, int single_pro) {
++    int match = -1, only = -1, total = 0;
++    for (int i = 0; i < count; i++) {
++        if (!pads[i].name) continue;
++        if (entry) {
++            if (pads[i].entry == entry) return i;
++            continue;
++        }
++        only = i;
++        total++;
++        if (name && *name && !strcmp(pads[i].name, name)) {
++            if (match >= 0) return -1;
++            match = i;
++        }
++    }
++    return single_pro && total == 1 ? only : match;
++}
+ // 北通宙斯 NS 模式上报 Nintendo 的 VID/PID。完整蓝牙地址只用于核对前缀。
+ static inline int s2a_hidg_is_betop_ns(int vid, int pid, const char *transport, const char *address) {
+     if (vid != 0x057e || pid != 0x2009 || !transport || strcasecmp(transport, "Bluetooth") ||
+diff --git a/macos/hid_pad.h b/macos/hid_pad.h
+index 74f6b034b..70904b8b8 100644
+--- a/macos/hid_pad.h
++++ b/macos/hid_pad.h
+@@ -69,9 +69,9 @@ int s2a_pro_parse(const uint8_t *r, size_t n, s2a_pro_cal *l, s2a_pro_cal *rc, u
+ uint8_t s2a_pro_player_lights(int slot);
+ // 纯函数（单测用）：49 字节 Switch Pro HID 输出报告，左 / 右马达各 4 字节；seq 取低 4 位
+ void s2a_pro_rumble_packet(const s2a_pad_vibration pair[2], uint8_t seq, uint8_t out[49]);
+-// 按 HID 产品名找已接上的第三方 Pro；有则建立反馈会话，并把标准 Pro 震动报告写给它
++// 会话可按唯一同名 Pro 补建。播放优先匹配物理 ID；single_pro 表示系统端只有这一只 Switch Pro。
+ int s2a_mac_hid_pad_has_pro(const char *name);
+-int s2a_mac_hid_pad_rumble(const char *name, const s2a_pad_vibration pair[2]);
++int s2a_mac_hid_pad_rumble(const char *name, uint64_t entry, int single_pro, const s2a_pad_vibration pair[2]);
+ // ---- Xbox 有线手柄 GIP 协议 ----
+ // 纯函数（单测用）：一条 0x20 GIP 输入报告（含报告号）→ buttons 位（同 s2a_hid_pad 的位序）与四个摇杆值（-32768..32767，上/右为正）；不是 GIP 输入报告回 0
+ int s2a_gip_parse(const uint8_t *r, size_t n, uint32_t *buttons, int16_t ax[4]);
+diff --git a/macos/hid_pad.m b/macos/hid_pad.m
+index 36bb4663f..65efa5676 100644
+--- a/macos/hid_pad.m
++++ b/macos/hid_pad.m
+@@ -193,32 +193,44 @@ static void report_cb(void *ctx, IOReturn r, void *sender, IOHIDReportType type,
+     }
+     pthread_mutex_unlock(&g_mu);
+ }
+-static hp_dev *pro_by_name_locked(const char *name) {
+-    if (!name || !name[0]) return NULL;
+-    for (int i = 0; i < S2A_HID_PAD_MAX; i++) if (g_dev[i].dev && g_dev[i].pro && !strcmp(g_dev[i].name, name)) return &g_dev[i];
+-    return NULL;
++static hp_dev *rumble_target_locked(const char *name, uint64_t entry, int single_pro) {
++    s2a_hidg_pro_device pads[S2A_HID_PAD_MAX] = {0};
++    for (int i = 0; i < S2A_HID_PAD_MAX; i++) {
++        hp_dev *d = &g_dev[i];
++        if (!d->dev || d->is_xbox) continue;
++        // 物理 ID 来自系统的 Switch Pro 描述文件，HID 产品名本身可能不含 Pro Controller。
++        if (!d->pro && (!entry || entry != d->entry)) continue;
++        if (s2a_joycon_half_entry(d->entry)) continue;
++        pads[i] = (s2a_hidg_pro_device){d->name, d->entry};
++    }
++    int i = s2a_hidg_rumble_target(pads, S2A_HID_PAD_MAX, name, entry, single_pro);
++    return i < 0 ? NULL : &g_dev[i];
+ }
+ int s2a_mac_hid_pad_has_pro(const char *name) {
+-    pthread_mutex_lock(&g_mu); int found = pro_by_name_locked(name) != NULL; pthread_mutex_unlock(&g_mu); return found;
++    pthread_mutex_lock(&g_mu); int found = rumble_target_locked(name, 0, 0) != NULL; pthread_mutex_unlock(&g_mu); return found;
+ }
+-int s2a_mac_hid_pad_rumble(const char *name, const s2a_pad_vibration pair[2]) {
+-    pthread_mutex_lock(&g_mu); hp_dev *d = pro_by_name_locked(name);
++int s2a_mac_hid_pad_rumble(const char *name, uint64_t entry, int single_pro, const s2a_pad_vibration pair[2]) {
++    pthread_mutex_lock(&g_mu); hp_dev *d = rumble_target_locked(name, entry, single_pro);
+     IOHIDDeviceRef dev = d ? (IOHIDDeviceRef)CFRetain(d->dev) : NULL; uint8_t seq = d ? d->cnt++ : 0; pthread_mutex_unlock(&g_mu);
+     if (!dev) return 0;
+     uint8_t report[49]; s2a_pro_rumble_packet(pair, seq, report);
+     IOReturn rc = IOHIDDeviceSetReport(dev, kIOHIDReportTypeOutput, 0x01, report, sizeof report);
+-    if (rc != kIOReturnSuccess) {
+-        pthread_mutex_lock(&g_mu); uint64_t now = hp_now_us(); hp_dev *live = pro_by_name_locked(name);
+-        if (live && now - live->rumble_log_us >= 1000000) { live->rumble_log_us = now;
+-            fprintf(stderr, "【红】手柄震动：第三方 Pro HID %s SetReport 失败 0x%x（标准 Pro 震动报告）\n", name, rc); }
+-        pthread_mutex_unlock(&g_mu);
+-    } else {
+-        pthread_mutex_lock(&g_mu); hp_dev *live = pro_by_name_locked(name);
+-        if (live && !live->rumble_said) { live->rumble_said = 1;
+-            fprintf(stderr, "[输入] 第三方 Pro HID 震动：首包已发 %s\n", live->name); }
+-        pthread_mutex_unlock(&g_mu);
++    // 写报告时没持锁，热插拔后同一格可能已换设备。
++    pthread_mutex_lock(&g_mu);
++    if (d->dev == dev) {
++        if (rc != kIOReturnSuccess) {
++            uint64_t now = hp_now_us();
++            if (now - d->rumble_log_us >= 1000000) {
++                d->rumble_log_us = now;
++                fprintf(stderr, "【红】手柄震动：第三方 Pro HID %s SetReport 失败 0x%x（标准 Pro 震动报告）\n", d->name, rc);
++            }
++        } else if (!d->rumble_said) {
++            d->rumble_said = 1;
++            fprintf(stderr, "[输入] 第三方 Pro HID 震动：首包已发 %s\n", d->name);
++        }
+     }
+-    CFRelease(dev); return 1;
++    pthread_mutex_unlock(&g_mu);
++    CFRelease(dev); return rc == kIOReturnSuccess;
+ }
+ // Switch Pro 子命令：输出报告 0x01 = [0x01, 序号, 8 字节空振动, 子命令号, 参数…]（49 字节），delay_ms 后在主线程发
+ static void pro_subcmd_later(hp_dev *d, IOHIDDeviceRef dev, uint8_t cmd, const uint8_t *arg, size_t n, int delay_ms) {
+diff --git a/macos/joycon_imu.h b/macos/joycon_imu.h
+index af46533f3..8f4485c81 100644
+--- a/macos/joycon_imu.h
++++ b/macos/joycon_imu.h
+@@ -22,8 +22,10 @@ int s2a_joycon_imu_read_id_burst(const char *id, s2a_pad_motion *out, int max);
+ int s2a_joycon_imu_read_registry(uint64_t registry_id, s2a_pad_motion *out);
+ int s2a_joycon_imu_read_registry_burst(uint64_t registry_id, s2a_pad_motion *out, int max);
+ 
+-// 一代 Joy-Con / Pro 的 HID 震动（GameController 不给 haptics 时）：which bit0 = 左只、bit1 = 右只、bit2 = Pro；pair = 左右两侧。返回实际发到的位
+-int s2a_joycon_rumble(int which, const s2a_pad_vibration pair[2]);
++// 一代 Joy-Con / Pro 的 HID 震动：which bit0 = 左只、bit1 = 右只、bit2 = Pro；pair = 左右两侧。Pro 有物理 ID 时只发给该设备。返回写入成功的位
++// usb_gain > 0 仅用于显式选中的 USB Pro，0 沿用原始 Joy-Con 编码。
++void s2a_usb_pro_set_percent(int percent);
++int s2a_joycon_rumble(int which, uint64_t entry, const s2a_pad_vibration pair[2], float usb_gain);
+ 
+ // D2（#520）：一代 Joy-Con 按设备读按键 / 摇杆（两只被 macOS 合成一个时也各算一位玩家）。缺省关；开了手柄出全报告 0x30
+ void s2a_joycon_pad_set_enabled(int enabled);
+diff --git a/macos/joycon_imu.m b/macos/joycon_imu.m
+index df75a1014..2aaf61377 100644
+--- a/macos/joycon_imu.m
++++ b/macos/joycon_imu.m
+@@ -3,6 +3,7 @@
+ #import <IOKit/hid/IOHIDManager.h>
+ #import <GameController/GameController.h>
+ #include "joycon_imu.h"
++#include "usb_pro_rumble.h"
+ #include "imu_burst.h"
+ #include "hid_generic.h"
+ #include <pthread.h>
+@@ -28,6 +29,7 @@
+     s2a_pad_motion sample;
+     int known;
+     s2a_imu_burst burst;      // 补满采样：0x30 一包 3 组 IMU 按记账时钟入队（macos/imu_burst.h），服务层一拍取走逐笔写进游戏
++    int usb_pro_active;
+     int vib_on;               // 发过「开震动」子命令 0x48（#520 E 一代手柄 HID 震动）
+     uint64_t rumble_gen;      // 每发一包加一：1 秒后还是这一包就补中性停下
+     uint32_t pad_buttons;     // D2：这一只自己的按键 / 摇杆（s2a_joycon1_decode；两只被 macOS 合成一个时也各算一位玩家）
+@@ -451,10 +453,13 @@ int s2a_joycon_imu_read(s2a_pad_motion *out_l, s2a_pad_motion *out_r) {
+     return mask;
+ }
+ 
++// 滑块和输出共用 g_mu。0% 仍通过 USB Pro 编码发送停震包。
++static int usb_pro_percent = 25;
++
+ // 一代 Joy-Con / Pro 的 HID 震动（#520 E）：macOS GameController 不给任天堂一代手柄 haptics 时，front_mac.m 交到这里。
+ //   which：bit0 = 左只、bit1 = 右只、bit2 = Pro；pair[0] / [1] = 左 / 右两侧。
+ //   第一次先发子命令 0x48 开震动，之后发报告 0x10（只有震动）；1 秒没新的就补一包中性，免得游戏停了还一直震。返回实际发到的位
+-static void rumble_dev_locked(jc_dev *d, const s2a_pad_vibration pair[2]) {
++static int rumble_dev_locked(jc_dev *d, const s2a_pad_vibration pair[2], float usb_gain) {
+     if (!d->vib_on) { send_sub(d, 0x48, 1); d->vib_on = 1; }
+     // 单只 Joy-Con 只有自己那一侧：取两侧里强的那份放进它那半包（游戏把单只当横握 Pro 时两侧都给）
+     s2a_pad_vibration left = pair[0], right = pair[1];
+@@ -463,9 +468,30 @@ static void rumble_dev_locked(jc_dev *d, const s2a_pad_vibration pair[2]) {
+         left = right = strong;
+     }
+     uint8_t report[10] = {0x10, (uint8_t)(d->pkt++ & 0x0f)};
+-    s2a_joycon1_rumble_encode(left, report + 2);
+-    s2a_joycon1_rumble_encode(right, report + 6);
+-    IOHIDDeviceSetReport(d->device, kIOHIDReportTypeOutput, 0x10, report, sizeof report);
++    int percent = usb_pro_percent;
++    if (usb_gain > 0) {
++        s2a_usb_pro_encode(left, usb_gain, percent, report + 2);
++        s2a_usb_pro_encode(right, usb_gain, percent, report + 6);
++    } else {
++        s2a_joycon1_rumble_encode(left, report + 2);
++        s2a_joycon1_rumble_encode(right, report + 6);
++    }
++    IOReturn rc = IOHIDDeviceSetReport(d->device, kIOHIDReportTypeOutput, 0x10, report, sizeof report);
++    if (rc != kIOReturnSuccess) {
++        static uint64_t last_error_us;   // g_mu
++        uint64_t now = now_us();
++        if (now - last_error_us >= 1000000) {
++            last_error_us = now;
++            fprintf(stderr, "[输入] 一代 Joy-Con / Pro 震动：报告 0x10 写入失败 0x%x\n", rc);
++        }
++        return 0;
++    }
++    static int logged;
++    d->usb_pro_active = usb_gain > 0 && percent > 0;
++    if (usb_gain > 0 && !logged) {
++        logged = 1;
++        fprintf(stderr, "[输入] USB Pro 震动：报告 0x10，倍率 %.2f，兼容强度 %d%%\n", usb_gain, percent);
++    }
+     uint64_t gen = ++d->rumble_gen;
+     IOHIDDeviceRef device = d->device;
+     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+@@ -478,23 +504,47 @@ static void rumble_dev_locked(jc_dev *d, const s2a_pad_vibration pair[2]) {
+         }
+         pthread_mutex_unlock(&g_mu);
+     });
++    return 1;
+ }
++void s2a_usb_pro_set_percent(int percent) {
++    if (percent < 0 || percent > 100) return;
++    pthread_mutex_lock(&g_mu);
++    usb_pro_percent = percent;
++    if (!percent) {
++        const s2a_pad_vibration silent[2] = {0};
++        for (int i = 0; i < JC_N; i++) {
++            jc_dev *d = &g_dev[i];
++            if (d->device && d->usb_pro_active) rumble_dev_locked(d, silent, 1);
++        }
++    }
++    pthread_mutex_unlock(&g_mu);
++}
++
+ static void rumble_logged(void) {
+     static int logged;
+-    if (!logged) { logged = 1; fprintf(stderr, "[输入] 一代 Joy-Con / Pro：GameController 没有震动，改走 HID 震动\n"); }
++    if (!logged) { logged = 1; fprintf(stderr, "[输入] 一代 Joy-Con / Pro：已写入 HID 震动报告 0x10\n"); }
+ }
+ 
+-int s2a_joycon_rumble(int which, const s2a_pad_vibration pair[2]) {
++int s2a_joycon_rumble(int which, uint64_t entry, const s2a_pad_vibration pair[2], float usb_gain) {
+     ensure_manager();
+-    int sent = 0;
++    int sent = 0, tried = 0;
+     pthread_mutex_lock(&g_mu);
+-    for (int i = 0; i < JC_N; i++) {   // 系统合成的那一对 / 单只 / Pro：照左只、右只、Pro 各发给最先接上的那只（同改前只有一对时）
++    jc_dev *pro = NULL;
++    for (int i = 0; i < JC_N; i++) {
+         jc_dev *d = &g_dev[i];
+-        int bit = d->product_id == JC_PID_PRO ? 4 : 1 << d->slot;
+-        if (!d->device || !(which & bit) || (sent & bit)) continue;
+-        rumble_dev_locked(d, pair);
+-        sent |= bit;
++        if (!d->device) continue;
++        if (d->product_id == JC_PID_PRO) {
++            if (!(which & 4) || (entry && d->registry_id != entry)) continue;
++            if (pro) { pro = NULL; break; }   // 没有物理 ID 且多只 Pro，不能按接入顺序猜
++            pro = d;
++            continue;
++        }
++        int bit = 1 << d->slot;
++        if (!(which & bit) || (tried & bit)) continue;
++        tried |= bit;
++        if (rumble_dev_locked(d, pair, 0)) sent |= bit;
+     }
++    if (pro && rumble_dev_locked(pro, pair, usb_gain)) sent |= 4;
+     pthread_mutex_unlock(&g_mu);
+     if (sent) rumble_logged();
+     return sent;
+@@ -504,10 +554,10 @@ int s2a_joycon_rumble_id(const char *id, const s2a_pad_vibration pair[2]) {
+     ensure_manager();
+     pthread_mutex_lock(&g_mu);
+     jc_dev *d = find_id_locked(id);
+-    if (d) rumble_dev_locked(d, pair);
++    int sent = d && rumble_dev_locked(d, pair, 0);
+     pthread_mutex_unlock(&g_mu);
+-    if (d) rumble_logged();
+-    return d != NULL;
++    if (sent) rumble_logged();
++    return sent;
+ }
+ 
+ // D2（#520，一代 Joy-Con 按设备当玩家）：开 = 让手柄出全报告、按设备记按键；关 = 体感也没开就回简单报告（同改前）
+diff --git a/macos/usb_pro_rumble.h b/macos/usb_pro_rumble.h
+new file mode 100644
+index 000000000..587cee6a7
+--- /dev/null
++++ b/macos/usb_pro_rumble.h
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright 2026 S2Arm contributors
++// USB Pro 兼容模式。默认的 Joy-Con、蓝牙 Pro、系统手柄均不经过此编码。
++#ifndef S2A_USB_PRO_RUMBLE_H
++#define S2A_USB_PRO_RUMBLE_H
++#include "../runtime/include/s2a_pad.h"
++#include <math.h>
++#include <string.h>
++
++// 0.8.5 的 jc1_amp 在 (0, 0.12] 算出负值并归零。按 Switch 振幅表分段，
++// 每翻倍分别增加 4、16、32 档。0 留给停震，100 对应满幅。
++// https://github.com/dekuNukem/Nintendo_Switch_Reverse_Engineering/blob/master/rumble_data_table.md
++static inline uint8_t s2a_usb_pro_level(float a) {
++    if (!(a > 0)) return 0;
++    if (a >= 1) return 100;
++    if (a <= .010f) return 1;
++    float level = a < .112491f ? 15 + 4 * log2f(a / .112491f) :
++                  a < .224982f ? 15 + 16 * log2f(a / .112491f) :
++                                 31 + 32 * log2f(a / .224982f);
++    return (uint8_t)lroundf(level);
++}
++
++// USB Pro 直接缩放游戏的高低频振幅，保留弱反馈。两路均为零时发标准停震包。
++static inline void s2a_usb_pro_encode(s2a_pad_vibration v, float gain, int percent, uint8_t out[4]) {
++    float lo = isfinite(v.low_amp) ? fmaxf(0, fminf(1, v.low_amp)) : 0;
++    float hi = isfinite(v.high_amp) ? fmaxf(0, fminf(1, v.high_amp)) : 0;
++    float scale = gain * (percent / 100.f);
++    uint8_t low = s2a_usb_pro_level(lo * scale);
++    uint8_t high = s2a_usb_pro_level(hi * scale);
++    if (!low && !high) {
++        memcpy(out, (uint8_t[]){0, 1, 0x40, 0x40}, 4);
++        return;
++    }
++    v.low_amp = v.high_amp = 0;
++    s2a_joycon1_rumble_encode(v, out); // 仅复用频率位
++    out[1] = (out[1] & 1) | (high << 1);
++    out[2] = (out[2] & 127) | ((low & 1) << 7);
++    out[3] = 0x40 + (low >> 1);
++}
++#endif
+diff --git a/pack/jobs/build.py b/pack/jobs/build.py
+index 0a553e760..6bcb887c4 100644
+--- a/pack/jobs/build.py
++++ b/pack/jobs/build.py
+@@ -195,6 +195,8 @@ def runtime_env(c, game, runtime, input_ok=True):
+     if language is not None and language not in LANGUAGES:
+         raise Failure("游戏语言代码无效。")
+     env = c.env()
++    # USB Pro 由宿主按物理设备及传输类型匹配，强度沿用游戏内滑块的保存值。
++    env["S2A_USB_PRO_RUMBLE"] = "1"
+     env["S2A_IPHONE_VA"] = "0"   # 玩家起局不用 iPhone 地址模拟；开发 / 普查保留原生缺省（#1530）。
+     env.pop("S2A_VAMM_LAYOUT", None)
+     env.pop("S2A_PATCH_DIR", None)   # 补丁只在出包时读（随包 patch.tsv 在游戏数据目录里，宿主自己找）；玩家导入的在 <S2A_DOCS>/S2A/patches
+diff --git a/pack/jobs/tests/test_build.py b/pack/jobs/tests/test_build.py
+index e362c2caa..e0c21c39c 100644
+--- a/pack/jobs/tests/test_build.py
++++ b/pack/jobs/tests/test_build.py
+@@ -10,6 +10,14 @@ from jobcase import JobCase, ROOT
+ 
+ 
+ class BuildTests(JobCase):
++    def test_usb_pro_launch_uses_saved_strength(self):
++        import build
++        game = dict(id="0100000000000000", name="Test title")
++        with patch.dict(os.environ, S2A_USB_PRO_RUMBLE_PERCENT="100"):
++            env = build.runtime_env(self.c, game, self.root / "runtime")
++            self.assertEqual(env.get("S2A_USB_PRO_RUMBLE"), "1")
++            self.assertNotIn("S2A_USB_PRO_RUMBLE_PERCENT", env)
++
+     def test_player_launch_disables_iphone_va_in_real_child_only(self):
+         import build
+         game = dict(id="0100000000000000", name="Test title")
+diff --git a/runtime/tests/mk/mac_rumble.mk b/runtime/tests/mk/mac_rumble.mk
+index 088272c9a..e4bc7c687 100644
+--- a/runtime/tests/mk/mac_rumble.mk
++++ b/runtime/tests/mk/mac_rumble.mk
+@@ -3,6 +3,6 @@ NATIVE_TEST_OWN += mac_rumble
+ .PHONY: native-test-mac_rumble
+ native-test-mac_rumble:
+ 	@mkdir -p $(BUILD)/tests
+-	$(CC) $(CFLAGS) -Iios -o $(BUILD)/tests/t_mac_rumble runtime/tests/t_mac_rumble.c $(S2A_LIBM)
++	$(CC) $(CFLAGS) -Iios -Iruntime/include -o $(BUILD)/tests/t_mac_rumble runtime/tests/t_mac_rumble.c runtime/src/pad.c $(S2A_LIBM)
+ 	$(BUILD)/tests/t_mac_rumble macos/front_mac.m
+ TEST_TARGETS += native-test-mac_rumble
+diff --git a/runtime/tests/t_hid_generic.c b/runtime/tests/t_hid_generic.c
+index c144265c9..2f4436e73 100644
+--- a/runtime/tests/t_hid_generic.c
++++ b/runtime/tests/t_hid_generic.c
+@@ -105,6 +105,17 @@ int main(void) {
+     CHECK(s2a_hidg_route(1, 0x057e, 1, 0, 0) == S2A_HIDG_TAKE && s2a_hidg_route(1, 0, 0, 0, 0) == S2A_HIDG_TAKE, "Pro：原厂 / 0 号厂商都立刻读");
+     CHECK(s2a_hidg_route(1, 0x057e, 1, 1, 0) == S2A_HIDG_YIELD && s2a_hidg_route(1, 0, 0, 1, 5000000) == S2A_HIDG_YIELD, "Pro：系统列出同名就让（不成两个玩家）");
+     CHECK(s2a_hidg_is_pro("Lic Pro Controller") && s2a_hidg_is_pro("PRO CONTROLLER") && !s2a_hidg_is_pro("Stadia Controller") && !s2a_hidg_is_pro(""), "Pro 那一支按名字");
++    {
++        const s2a_hidg_pro_device pro[] = {{"Pro Controller", 10}, {"Pro Controller", 11}, {"Other Pro Controller", 12}};
++        CHECK(s2a_hidg_rumble_target(pro, 3, "Pro Controller", 11, 1) == 1, "同名 Pro 按物理 ID 选第二只");
++        CHECK(s2a_hidg_rumble_target(pro, 1, "Pro Controller", 11, 1) == -1, "物理 ID 不符，即使唯一同名也不发");
++        CHECK(s2a_hidg_rumble_target(pro, 2, "Pro Controller", 0, 1) == -1, "无 ID 且同名多只时不猜");
++        CHECK(s2a_hidg_rumble_target(pro, 3, "Other Pro Controller", 0, 0) == 2, "无 ID 时仍可精确匹配唯一同名设备");
++        CHECK(s2a_hidg_rumble_target(pro, 1, "GameSir", 0, 1) == 0, "系统认作 Switch Pro，厂商名与唯一 HID 产品名不同");
++        CHECK(s2a_hidg_rumble_target(pro, 2, "GameSir", 0, 1) == -1, "类别名不能在多只 Pro 中指定一只");
++        CHECK(s2a_hidg_rumble_target(pro, 1, "DUALSHOCK 4 Wireless Controller", 0, 0) == -1, "DS4 不借用唯一 Pro");
++        CHECK(s2a_hidg_rumble_target(pro, 0, NULL, 0, 1) == -1, "HID 尚未接上");
++    }
+     CHECK(s2a_hidg_jc_body_pid(0x2006, "Pro Controller") == 0x2009 && s2a_hidg_jc_body_pid(0x2007, "Wireless Pro Controller") == 0x2009, "冒用 Joy-Con 产品号的第三方 Pro：按 Pro 认");
+     CHECK(s2a_hidg_jc_body_pid(0x2006, "Joy-Con (L)") == 0x2006 && s2a_hidg_jc_body_pid(0x2007, "Joy-Con (R)") == 0x2007 && s2a_hidg_jc_body_pid(0x2006, NULL) == 0x2006 &&
+           s2a_hidg_jc_body_pid(0x2006, "Joy-Con Pro Controller Grip") == 0x2006 && s2a_hidg_jc_body_pid(0x2009, "Pro Controller") == 0x2009, "真 Joy-Con / 没名字 / 真 Pro：照产品号");
+diff --git a/runtime/tests/t_mac_rumble.c b/runtime/tests/t_mac_rumble.c
+index 3c6ab7f44..efaa6df6b 100644
+--- a/runtime/tests/t_mac_rumble.c
++++ b/runtime/tests/t_mac_rumble.c
+@@ -5,6 +5,7 @@
+ //   下限（11-29）：≤ S2A_HP_FLOOR 0.02 当 0、到 2 倍下限线性接回原曲线——一款平台动作游戏走动时一直给 0.001–0.02，原先抬成 0.10–0.33，一走就震。
+ // 用法：t_mac_rumble <front_mac.m 路径>
+ #include "haptic_retry.h"
++#include "../../macos/usb_pro_rumble.h"
+ #include "../macos/rumble_session.h"
+ #include <math.h>
+ #include <stdatomic.h>
+@@ -21,8 +22,49 @@ static int hid_only_without_haptics(const char *text) {
+     const char *end = g ? strstr(g, "if (r->split < 0)") : NULL;
+     return g && call && end && count_in(text, "s2a_mac_hid_pad_rumble(") == 1 && call > g && call < end;
+ }
++// 两条 HID 路径共享同一个物理 ID；一代路径写入成功才提前返回，Joy-Con 不借用 Pro。
++static int gen1_falls_through(const char *text) {
++    const char *play = strstr(text, "static void rumbler_play");
++    const char *jc = play ? strstr(play, "if (mask && !r->usbProEntry && s2a_joycon_rumble(mask, entry, pair, 0)) return;") : NULL;
++    const char *guard = jc ? strstr(jc, "if (mask && mask != 4) return;") : NULL;
++    return guard && strstr(guard, "s2a_mac_hid_pad_rumble(r->device.vendorName.UTF8String, entry, singlePro, pair)");
++}
+ static int near(float got, float want) { return fabsf(got - want) < 0.005f; }
+ 
++static void usb_pro_encoding(void) {
++    uint8_t packet[4];
++    int lost = 0, invalid = 0;
++    const int percents[] = {10, 45, 100};
++    for (int p = 0; p < 3; p++) {
++        int previous = 0;
++        for (int i = 0; i <= 1000; i++) {
++            float a = i / 1000.f;
++            s2a_usb_pro_encode(((s2a_pad_vibration){a, 160, a, 320}), 1, percents[p], packet);
++            int low = (packet[3] - 64) * 2 + (packet[2] >> 7), high = packet[1] >> 1;
++            if (i > 0 && (!low || !high)) lost++;
++            if (i == 0 && memcmp(packet, (uint8_t[]){0, 1, 64, 64}, 4)) invalid++;
++            if (low != high || low < previous || low > 100) invalid++;
++            previous = low;
++        }
++    }
++    check(!lost, "USB Pro 三档各 1000 个有效振幅均不编码为停震");
++    check(!invalid, "USB Pro 静音、单调、低频奇数档和高频对齐");
++    s2a_usb_pro_encode((s2a_pad_vibration){1, 240, 1, 480}, 1, 0, packet);
++    check(!memcmp(packet, (uint8_t[]){0, 1, 64, 64}, 4), "USB Pro 滑块 0% 在满幅下仍发送标准停震包");
++    // 160 / 320 Hz，原始振幅 0.0598 对应 11 档，减半后 0.0299 对应 7 档。
++    s2a_pad_vibration v = {.0598f, 160, .0598f, 320};
++    s2a_usb_pro_encode(v, 1, 100, packet);
++    check(!memcmp(packet, (uint8_t[]){0, 0x17, 0xc0, 0x45}, 4), "USB Pro 原幅输出并保留低频奇数档");
++    s2a_usb_pro_encode(v, 1, 50, packet);
++    check(!memcmp(packet, (uint8_t[]){0, 0x0f, 0xc0, 0x43}, 4), "USB Pro 独立强度在编码前生效");
++    v.high_amp = .1196f;
++    s2a_usb_pro_encode(v, .5f, 100, packet);
++    check(!memcmp(packet, (uint8_t[]){0, 0x17, 0xc0, 0x43}, 4), "USB Pro 全局倍率线性作用于两路原始振幅");
++    v.high_amp = NAN;
++    s2a_usb_pro_encode(v, 1, 100, packet);
++    check(packet[1] == 1 && packet[3] == 0x45, "USB Pro 单频信号不带起另一频段");
++}
++
+ int main(int argc, char **argv) {
+     if (argc != 2) { fprintf(stderr, "用法：t_mac_rumble <front_mac.m 路径>\n"); return 2; }
+     FILE *file = fopen(argv[1], "rb");
+@@ -32,6 +74,11 @@ int main(int argc, char **argv) {
+     fclose(file);
+     source[size] = 0;
+ 
++    usb_pro_encoding();
++    check(after(source, "getenv(\"S2A_USB_PRO_RUMBLE\")", "gen1_rumble_mask(device) != 4") &&
++          after(source, "IORegistryEntryIDMatching(entry)", "[transport isEqual:@\"USB\"]") &&
++          after(source, "if (r->usbProEntry && s2a_joycon_rumble(4, r->usbProEntry, pair, rumble_scale()))", "if (!r->device.haptics)"),
++          "USB Pro 显式启用，核对设备类别、物理 ID、USB 传输，写入失败继续走原路径");
+     // ---- 换算 ----
+     check(s2a_hp_feel(0) == 0 && s2a_hp_feel(-1) == 0 && s2a_hp_feel(NAN) == 0, "0 / 负数 / NaN → 0（不震）");
+     check(near(s2a_hp_feel(0.064f), 0.530f), "现场常见振幅 0.064 → 0.53（按原值 0.064 没感觉）");
+@@ -69,8 +116,9 @@ int main(int argc, char **argv) {
+     check(after(source, "s2a_mac_rumble_claim_epoch", "has_pro, rumble_off())"),
+           "rumble_session 调用点把关闭状态原样传给 helper，不反传");
+ 
+-    // ---- 有 CoreHaptics 的手柄完全不进 HID 路径（维护者 11-29：这条只在无 haptics 时走，最坏照旧不震，不碰有 haptics 的手柄）----
++    // ---- 标准 Pro 兜底出口仍只在无 CoreHaptics 时尝试，USB Pro 显式选用的 0x10 单独验证----
+     check(hid_only_without_haptics(source), "HID 震动出口只在 !r->device.haptics 分支里（全文 1 处，在 split 分支之前）");
++    check(gen1_falls_through(source), "一代 Pro 未写入时，用同一物理 ID 转到标准 Pro HID，Joy-Con 不转发");
+     check(!hid_only_without_haptics("static void rumbler_play(S2ARumbler *r, s2a_pad_vibration pair[2]) {\n    if (s2a_mac_hid_pad_rumble(n, pair)) return;\n    if (!r->device.haptics) { rumbler_stop(r); return; }\n    if (r->split < 0) {"),
+           "负对照：HID 出口挪到 haptics 判断之前（有 haptics 的手柄也会进）→ 判据红");
+     {   // 行为：有 haptics 的手柄换上时 rumble_select 已给会话号（这里 7）；同名第三方 Pro 也在（has_pro = 1）时补建逻辑不另起会话、不动计数器

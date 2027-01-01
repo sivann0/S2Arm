@@ -1,0 +1,756 @@
+diff --git a/graphics/gate.sh b/graphics/gate.sh
+index 3eaae951a..dc3ff251e 100644
+--- a/graphics/gate.sh
++++ b/graphics/gate.sh
+@@ -472,6 +472,7 @@ py_items() {
+     job vs_pull timeout 300 python3 graphics/tools/direct/tests/t_vs_pull.py   # 拉取式顶点输入变体 _bp：形状 + GPU 逐格式与 Metal 顶点抓取逐位同
+     job fout_fc timeout 300 python3 graphics/tools/direct/tests/t_fout_fc.py
+     job fs_nd timeout 300 python3 graphics/tools/direct/tests/t_fs_nd.py   # 没有深度 / 模板附件时片元不写深度 / 模板（S2A_ND，Dsh.cs ND_DECL）
++    job early_hint timeout 300 python3 graphics/tools/direct/tests/t_early_hint.py   # 只写池表提示位的片元仍做早测；着色后才定覆盖的管线用 main0_late
+     job se_want timeout 60 python3 tests/se_want_test.py
+   fi
+   need_compute_outline && job compute_outline timeout 180 python3 graphics/tools/direct/tests/t_compute_outline.py
+diff --git a/graphics/nvn/gfx/nvn/nvn_geometry.inc b/graphics/nvn/gfx/nvn/nvn_geometry.inc
+index 718b5d044..1be93528b 100644
+--- a/graphics/nvn/gfx/nvn/nvn_geometry.inc
++++ b/graphics/nvn/gfx/nvn/nvn_geometry.inc
+@@ -918,7 +918,7 @@ static int mtk_pack_pair_src(NSString *msrcIn, NSString *fsrcIn, NSString **out_
+     }
+     {
+         static NSRegularExpression *rxMain0U; static dispatch_once_t onceU;
+-        dispatch_once(&onceU, ^{ rxMain0U = [NSRegularExpression regularExpressionWithPattern:@"\\n(?:\\[\\[[^\\]]+\\]\\]\\s+)?fragment\\s+main0_out_u\\s+main0_u\\(" options:0 error:nil]; });
++        dispatch_once(&onceU, ^{ rxMain0U = [NSRegularExpression regularExpressionWithPattern:@"\\n(?:\\[\\[[^\\]]+\\]\\]\\s+)?fragment\\s+(?:main0_out_u\\s+main0_u|main0_out\\s+main0_late)\\(" options:0 error:nil]; });
+         NSTextCheckingResult *mu = [rxMain0U firstMatchInString:fsrc options:0 range:NSMakeRange(0, fsrc.length)];
+         if (mu) fsrc = [fsrc substringToIndex:mu.range.location];
+     }
+diff --git a/graphics/nvn/gfx/nvn/nvn_mtl.m b/graphics/nvn/gfx/nvn/nvn_mtl.m
+index e7e3c14ec..1b7f857a2 100644
+--- a/graphics/nvn/gfx/nvn/nvn_mtl.m
++++ b/graphics/nvn/gfx/nvn/nvn_mtl.m
+@@ -10462,7 +10462,7 @@ @interface NvShader : NSObject { @public id<MTLLibrary> ft_lib; uint8_t ft_tried
+     uint8_t tensor, tensor_log;   // HMMA: 1 = spatial stand-in, 2 = none, 3 = native SIMD-group matrix ABI 1; 0 = not checked
+     uint16_t tensor_sq;   // S2Arm 11-05: such a shader's HMUL2 Rd, Ra, |Ra| (nvn2_hsq_count): its output is the signed square of what it reads plus the network's residual, the stand-in squares its input (nvn_tensor.inc)
+     uint16_t tensor_srgb;   // HSETP2 Rd, Ra, 0.04045 (nvn2_srgb_count): its output is the sRGB decode (to linear) of what it reads plus the network's residual, the stand-in decodes its input (nvn_tensor.inc)
+-    id<MTLLibrary> at_lib; NSString *at_main, *at_u; NSMutableDictionary<NSNumber *, id<MTLFunction>> *at_fns; NSMutableArray *pb_specs; uint8_t has_atms, fout_fc, nd_fc; uint8_t pb_av, pb_av_done, pb_bad, pb_stav;   // gap families 34 / 37: a fragment main0 declaring S2A_AT / S2A_MSOFF (Dsh.cs FsAlphaMs): its library and entry names, specialized per (u, at, msoff, output types) on demand (fs_atms_fn); fout_fc: main0 also declares S2A_FU / S2A_FS (Dsh.cs FsFout), its output types are constants too
++    id<MTLLibrary> at_lib; NSString *at_main, *at_u, *at_late; NSMutableDictionary<NSNumber *, id<MTLFunction>> *at_fns; NSMutableArray *pb_specs; uint8_t has_atms, fout_fc, nd_fc; uint8_t pb_av, pb_av_done, pb_bad, pb_stav;   // gap families 34 / 37: a fragment main0 declaring S2A_AT / S2A_MSOFF (Dsh.cs FsAlphaMs): its library and entry names, specialized per (u, at, msoff, output types) on demand (fs_atms_fn); fout_fc: main0 also declares S2A_FU / S2A_FS (Dsh.cs FsFout), its output types are constants too
+     NSMutableDictionary<NSNumber *, id> *advb;   // NVN advanced-blend variants (nvn_advblend.inc) by mode: @[library, its main0's constants] ready / @0 being made / NSNull failed (g_atfn_lock)
+     int load_depth_zero;   // captured with the identity, also used by its layer variant
+     uint8_t lay_ent;   // 12-10：按图层入口载的那一版（shader_get_layer / 预热按种子键 PSO_SKEY_LAYER）：种子键带这一位、补回照它重载
+@@ -11197,7 +11197,7 @@ static int sh_fn_constants(NvShader *o, id<MTLLibrary> lib, NSString *main, NSSt
+     uint8_t av = 0, st = pb_st_avail(fc); for (int i = 0; i < 8; i++) if (fc[[NSString stringWithFormat:@"s2a_pb%d_c", i]]) av |= (uint8_t)(1u << i);
+     o->pb_av = av; o->pb_stav = st; o->pb_av_done = 1;   // fs_pb_avail reads these (the shader is not shared yet); pb_stav: outputs whose blend state is a function constant too (#1369)
+     if (!fc.count) return 1;
+-    if (fc_has_index(fc, SE_FC)) { o->se_fc = 1; o->se_lib = lib; o->se_name = main; }   // 片元 / 计算：采样模拟在 main0 里由常量开关（se_packed）
++    if (fc_has_index(fc, SE_FC)) { o->se_fc = 1; o->se_lib = lib; o->se_name = o->at_late ?: main; }   // 片元 / 计算：采样模拟在 main0 里由常量开关（se_packed）
+     if (stage == 1 && fc[@"S2A_AT"]) { o->has_atms = 1; o->at_lib = lib; o->at_main = main; o->at_u = o->fn_u ? main_u : nil; o->fout_fc = fc[@"S2A_FU"] != nil; o->nd_fc = fc_has_index(fc, 104); }   // gap families 34 / 37 (fs_atms_fn)
+     o->native_lb = !g_lb_emu && fc_has_index(fc, LBN_FC);
+     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new]; set_native_lod(o, cv);
+@@ -11519,6 +11519,7 @@ static inline int shader_fragz_from_json(NSDictionary *j, int fragc) {
+                 if ([v isKindOfClass:[NSDictionary class]] && v[@"output_control_points"]) { o->tess_ocp = [v[@"output_control_points"] unsignedIntValue]; break; } } }
+         else o->tess_ocp = 0;   // domain: ocp无意义
+     }
++    if (stage == 1 && [j[@"entry_late"] isKindOfClass:[NSString class]]) o->at_late = fnn(o, j[@"entry_late"]);   // before sh_fn_constants: the sampler-emulation variants take it
+     if (!sh_fn_constants(o, lib, fnn(o, entry), o->fn_u ? fnn(o, j[@"entry_u"]) : nil, stage, pc)) return nil;
+     if (!shader_args_init(o)) return nil;
+     if (o->rf.has_c1 && !t_hydrate) c1_store(o);
+@@ -14265,8 +14266,11 @@ @interface NvPbSpec : NSObject { @public pb_spec_key k; id<MTLFunction> fn; int
+ @implementation NvPbSpec @end
+ // 片元写深度 / 模板、这一遍没有那种附件（12-05，Dsh.cs ND_DECL）：S2A_ND 位 0 = 没有深度附件、位 1 = 没有模板附件；不写的着色器（nd_fc = 0）恒 0，不多出特化
+ static uint32_t pso_nd_bits(const NvShader *fs, const pso_key *k) { return fs && fs->nd_fc ? (k->dfmt ? 0u : 1u) | (k->sfmt ? 0u : 2u) : 0u; }
++// main0 of a fragment shader whose only writes are the host's pool-table hints runs its depth test early (Dsh.cs EarlyHint), so the hidden-surface removal those writes would turn off
++//   stays. Depth is then written before the shader decides coverage: a pipeline whose coverage it decides (alpha test, full sample mask, alpha to coverage) takes the entry without it
++static int fs_late(const NvShader *fs, const pso_key *k) { return fs && fs->at_late && (k->at || k->msoff || k->a2c); }
+ static void fs_pb_key(pb_spec_key *o, const pso_key *k, uint32_t pb, uint32_t need, uint32_t mode, int at, int msoff, uint32_t nd) {
+-    memset(o, 0, sizeof *o); o->pb = pb; o->need = need & 0xffffffu; o->mode = mode; o->at = at; o->msoff = msoff != 0; o->nd = nd;
++    memset(o, 0, sizeof *o); o->pb = pb; o->need = need & 0xffffffu; o->mode = mode; o->at = at; o->msoff = (msoff != 0) | (k->a2c != 0) << 1; o->nd = nd;
+     for (int i = 0; i < 8; i++) if (pb >> i & 1) { o->st[i][0] = pb_st_rgb(&k->blend[i]); o->st[i][1] = pb_st_a(&k->blend[i]); }
+ }
+ static NvPbSpec *fs_pb_find(NvShader *fs, const pb_spec_key *key) {   // 调用方持 g_atfn_lock
+@@ -14275,9 +14279,10 @@ static void fs_pb_key(pb_spec_key *o, const pso_key *k, uint32_t pb, uint32_t ne
+ }
+ static id<MTLFunction> fs_pb_fn(NvShader *fs, const pso_key *k, int at, int msoff, uint32_t need, uint32_t pb, uint32_t mode) {
+     id<MTLLibrary> lib = fs->has_atms ? fs->at_lib : fs->plib;
+-    NSString *name = fs->has_atms ? fs->at_main : fs->fn.name;
++    int late = fs_late(fs, k);
++    NSString *name = fs->has_atms ? (late ? fs->at_late : fs->at_main) : fs->fn.name;
+     NSDictionary *afc = nil;
+-    if (mode && advb_state(fs, mode, &lib, &afc) == ADVB_READY) name = @"main0"; else mode = 0;
++    if (mode && advb_state(fs, mode, &lib, &afc) == ADVB_READY) name = late && [lib.functionNames containsObject:@"main0_late"] ? @"main0_late" : @"main0"; else mode = 0;
+     if (!lib || !name) return nil;
+     uint32_t nd = pso_nd_bits(fs, k);
+     pb_spec_key key; fs_pb_key(&key, k, pb, need, mode, at, msoff, nd);
+@@ -14345,10 +14350,10 @@ static uint16_t pso_color_round_mask(const pso_key *k, NvShader *fs, int merged)
+ // S2Arm: the fragment shader's typed-output entry point for this need mask: cached, else loaded from the fallback directory's <key>_t<u>_<s>.metal that an earlier pso_fout_variant wrote (this run or
+ // an earlier one: the background prewarm of a recorded pipeline has no guest program to translate from, but the variant is on disk). nil when there is none. Pipelines are built on several threads
+ static pthread_mutex_t g_fnt_mu = PTHREAD_MUTEX_INITIALIZER;
+-static id<MTLFunction> fs_atms_fn(NvShader *fs, int u, int at, int msoff, uint32_t need, uint32_t nd);
++static id<MTLFunction> fs_atms_fn(NvShader *fs, int u, int at, int msoff, int late, uint32_t need, uint32_t nd);
+ static id<MTLFunction> fs_typed_fn(NvShader *fs, uint32_t need) {
+     // #427: a library whose main0 takes its output types as function constants (Dsh.cs FsFout) is only specialized: no entry from the package's _ft, no source compile on the device
+-    if (fs->fout_fc) return fs_atms_fn(fs, 0, 0, 0, need, 0);
++    if (fs->fout_fc) return fs_atms_fn(fs, 0, 0, 0, 0, need, 0);
+     pthread_mutex_lock(&g_fnt_mu);
+     id f = fs->fn_t[@(need)];
+     if (!f) {   // the library first: the package compiles the variants its pipeline seeds need into <key>_ft (dmsh_build.py ft_finish), so a new chain does not turn them into first-use builds
+@@ -14643,10 +14648,10 @@ static int vp_ask(const prog_t *p, NvShader *vs, uint32_t miss) {
+ //   (1 NEVER … 7 GEQUAL; not given when 0, the test compiled out) and S2A_MSOFF = sample mask written full. Built once per (u, at, msoff, need) and kept; nil when the shader declares none.
+ //   need (#427, pso_fout_need): the output types, given as S2A_FU = bits 0–7 (unsigned integer targets) and S2A_FS = bits 8–16 (signed, bit 8 there = dual-source blending) when main0
+ //   declares them (fout_fc, Dsh.cs FsFout); nil for a need on a shader without them (the caller goes the old way: main0_u / _ft / a variant compiled on the device)
+-static id<MTLFunction> fs_atms_fn(NvShader *fs, int u, int at, int msoff, uint32_t need, uint32_t nd) {
++static id<MTLFunction> fs_atms_fn(NvShader *fs, int u, int at, int msoff, int late, uint32_t need, uint32_t nd) {
+     if (!fs || !fs->has_atms || (u && !fs->at_u) || (need && !fs->fout_fc)) return nil;
+     if (!fs->nd_fc) nd = 0;
+-    NSNumber *key = @((uint64_t)need << 16 | (uint64_t)(nd << 10 | u << 9 | at << 1 | (msoff != 0)));
++    NSNumber *key = @((uint64_t)need << 16 | (uint64_t)(nd << 10 | u << 9 | (late != 0) << 8 | at << 1 | (msoff != 0)));
+     os_unfair_lock_lock(&g_atfn_lock); id<MTLFunction> f = fs->at_fns[key]; os_unfair_lock_unlock(&g_atfn_lock);
+     if (f) return f;
+     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+@@ -14655,7 +14660,7 @@ static int vp_ask(const prog_t *p, NvShader *vs, uint32_t miss) {
+     if (need) { uint32_t fu = need & 0xff, fsg = need >> 8; [cv setConstantValue:&fu type:MTLDataTypeUInt withName:@"S2A_FU"]; [cv setConstantValue:&fsg type:MTLDataTypeUInt withName:@"S2A_FS"]; }
+     if (nd) [cv setConstantValue:&nd type:MTLDataTypeUInt atIndex:104];   // S2A_ND（Dsh.cs ND_DECL）：没有深度 / 模板附件，不写深度 / 模板（pso_nd_bits）；按编号设
+     if (!u) set_native_lod(fs, cv);
+-    NSError *e = nil; f = [fs->at_lib newFunctionWithName:u ? fs->at_u : fs->at_main constantValues:cv error:&e];
++    NSError *e = nil; f = [fs->at_lib newFunctionWithName:u ? fs->at_u : late ? fs->at_late : fs->at_main constantValues:cv error:&e];
+     if (!f) { MLOG("【红】 fragment shader %s: specializing alpha test %d / multisampling off %d / output types %#x failed: %s", fs->key, at, msoff, need, e.localizedDescription.UTF8String); return nil; }
+     os_unfair_lock_lock(&g_atfn_lock); if (!fs->at_fns) fs->at_fns = [NSMutableDictionary dictionary]; fs->at_fns[key] = f; os_unfair_lock_unlock(&g_atfn_lock);
+     return f;
+@@ -14685,16 +14690,17 @@ static int vp_ask(const prog_t *p, NvShader *vs, uint32_t miss) {
+     uint32_t pb = fs && !fsfn && d.fragmentFunction == fs->fn ? pso_pb_eff(k, fs, merged, 1) : 0;   // one count per pipeline built (prewarm or first use) that wanted the switch and has none
+     id<MTLFunction> pbf = pb ? fs_pb_fn(fs, k, k->at, k->msoff, need, pb, advb_mode(k, pb)) : nil;
+     if (!pbf) pb = 0;
++    int late = fs_late(fs, k);
+     uint32_t nd = pso_nd_bits(fs, k);   // 片元写深度 / 模板、这一遍没有那种附件：特化掉（否则 Mac 建不出、iPhone 归档拒收）
+-    id<MTLFunction> fcf = !pb && need && fs->fout_fc ? fs_atms_fn(fs, 0, k->at, k->msoff, need, nd) : nil;   // #427: output types, alpha test and sample mask in one specialization of main0
++    id<MTLFunction> fcf = !pb && need && fs->fout_fc ? fs_atms_fn(fs, 0, k->at, k->msoff, late, need, nd) : nil;   // #427: output types, alpha test and sample mask in one specialization of main0
+     if (pbf) d.fragmentFunction = pbf;
+     else if (fcf) d.fragmentFunction = fcf;
+     else if (need && fs->fn_u && need == fs->u_mask) d.fragmentFunction = fs->fn_u;   // the integer attachments are exactly the outputs main0_u turns (dmsh_build.py fs_uint u_mask)
+     else if (need) { id<MTLFunction> t = fs_typed_fn(fs, need); if (t) d.fragmentFunction = t; }   // S2Arm: mixed float / integer targets, dual-source blending (pso_fout_variant)
+     else if (k->fc && fs && d.fragmentFunction == fs->fn) {   // S2Arm #800: the sampler-emulation variant (se_want: never with integer outputs)
+         id<MTLFunction> f = se_fn(fs, k->fc); if (f) d.fragmentFunction = f; else MLOG("【红】 fragment shader %s: pipeline keyed for its sampler-emulation variant (bits %d), which is not there: main0", fs->key, k->fc); }
+-    if (fs && (k->at || k->msoff || nd) && (d.fragmentFunction == fs->fn || (fs->fn_u && d.fragmentFunction == fs->fn_u))) {   // gap families 34 / 37: main0 / main0_u with the alpha test / full sample mask (and no depth / stencil output without the attachment)
+-        id<MTLFunction> f = fs_atms_fn(fs, d.fragmentFunction == fs->fn_u, k->at, k->msoff, 0, nd); if (f) d.fragmentFunction = f; }
++    if (fs && (k->at || k->msoff || late || nd) && (d.fragmentFunction == fs->fn || (fs->fn_u && d.fragmentFunction == fs->fn_u))) {   // gap families 34 / 37: main0 / main0_u with the alpha test / full sample mask (and no depth / stencil output without the attachment)
++        id<MTLFunction> f = fs_atms_fn(fs, d.fragmentFunction == fs->fn_u, k->at, k->msoff, late, 0, nd); if (f) d.fragmentFunction = f; }
+     else if (fs && (k->at || k->msoff) && !fcf && !pbf) RED_ONCE(135, "fragment shader %s: alpha test %d / multisampling off %d on a variant entry point without the constants (typed / sampler-emulation / merged): drawn without them", fs->key, k->at, k->msoff);
+     if (vs && vs->layer_out && k->fsfn != GEO_MARK) d.inputPrimitiveTopology = vs->geo_output == 1 ? MTLPrimitiveTopologyClassPoint : vs->geo_output == 6 ? MTLPrimitiveTopologyClassLine : MTLPrimitiveTopologyClassTriangle;
+     if (vs && (k->fsfn == TF_MARK || k->fsfn == GEO_MARK)) { d.vertexFunction = k->fsfn == GEO_MARK ? vs->geo_fn : vs->tf_fn; d.fragmentFunction = nil; d.rasterizationEnabled = NO; }   // transform feedback capture (tf_draw)
+diff --git a/graphics/nvn/tests/t_nvn_size_abi.m b/graphics/nvn/tests/t_nvn_size_abi.m
+index ca06764ff..76f0c42b3 100644
+--- a/graphics/nvn/tests/t_nvn_size_abi.m
++++ b/graphics/nvn/tests/t_nvn_size_abi.m
+@@ -340,11 +340,11 @@ int main(int argc,char **argv) { @autoreleasepool {
+       pso_key_fill(&k,vs,fs,cf,0,0,1,0); REQUIRE(g_red_once[134]==before+1&&k.at==NVN_ALPHA_FUNC_GREATER); state_reset(); }
+     // 缺口族 37（多重采样关，白盒）：关多重采样、4 样本目标 → 管线键 msoff = 1；NVN 缺省（开）→ 0；带 S2A_MSOFF 的特化函数建得出
+     { const uint32_t cf[8]={MTLPixelFormatRGBA32Float}; pso_key k; state_reset(); S.ms.enable=0; pso_key_fill(&k,vs,fs,cf,0,0,4,0); REQUIRE(fs->has_atms&&k.msoff==1&&k.at==0);   // 上一组的 GREATER 还在 S 里：先复位
+-      state_reset(); pso_key_fill(&k,vs,fs,cf,0,0,4,0); REQUIRE(k.msoff==0); REQUIRE(fs_atms_fn(fs,0,0,1,0,0)&&fs_atms_fn(fs,0,5,1,0,0)); }
++      state_reset(); pso_key_fill(&k,vs,fs,cf,0,0,4,0); REQUIRE(k.msoff==0); REQUIRE(fs_atms_fn(fs,0,0,1,0,0,0)&&fs_atms_fn(fs,0,5,1,0,0,0)); }
+     // #427 输出类型由常量选（Dsh.cs FsFout，白盒）：size_lod0_ps 的 main0 带 S2A_FU / S2A_FS（fout_fc）；画布 0 是 RGBA32Uint 的管线描述选到特化入口（不是 main0 本身）、建得出；
+     //   同一份描述换回不特化的 main0 建不出（浮点输出配不上无符号画布 = 原先要从源码现编变体的情形）；同一组常量第二次取到同一个函数（按 (u, at, msoff, need) 缓存）
+     { const uint32_t cf[8]={MTLPixelFormatRGBA32Uint}; pso_key k; state_reset(); pso_key_fill(&k,vs,fs,cf,0,0,1,0); REQUIRE(fs->fout_fc&&pso_fout_need(&k,fs,0)==1);
+-      MTLRenderPipelineDescriptor *d=pso_desc(&k,vs,fs,nil,0); REQUIRE(d.fragmentFunction&&d.fragmentFunction!=fs->fn&&d.fragmentFunction==fs_atms_fn(fs,0,0,0,1,0));
++      MTLRenderPipelineDescriptor *d=pso_desc(&k,vs,fs,nil,0); REQUIRE(d.fragmentFunction&&d.fragmentFunction!=fs->fn&&d.fragmentFunction==fs_atms_fn(fs,0,0,0,0,1,0));
+       NSError *e=nil; REQUIRE([g_dev newRenderPipelineStateWithDescriptor:d error:&e]);
+       d.fragmentFunction=fs->fn; e=nil; REQUIRE(![g_dev newRenderPipelineStateWithDescriptor:d error:&e]); }
+     // frag_coord_ps: exact, no texture entries → the pass copy. Two passes of different size in one submission, then a third pass in the next one
+diff --git a/graphics/tools/direct/dsh/Dsh.cs b/graphics/tools/direct/dsh/Dsh.cs
+index 3caed628f..fb4ff85ed 100644
+--- a/graphics/tools/direct/dsh/Dsh.cs
++++ b/graphics/tools/direct/dsh/Dsh.cs
+@@ -511,6 +511,8 @@ namespace S2A.Dsh
+                 full = DshFlat.GiantFix(full).Item1;   // 巨型着色器的尾部阶梯压平（同 dmsh_build.py giant_fix）
+                 if (stage == "ps" || stage == "cs") full = NativeLod(FsSe(full));   // 采样模拟由常量开关并进主入口（FsSe）：出包不再另编 _se 变体库，宿主特化 main0 即得
+                 ap = AllocProbe.Add("收尾·res 读 + GiantFix", ap);
++                List<object> binds = null; bool late = false;
++                if (stage == "ps" && fout) { binds = Reflect(stage, src, res); (full, late) = EarlyHint(full, binds); }
+                 Save(Key + "_b.metal", full);
+                 if (PackOut && (lay != null || fu != null)) Save(Key + "_b.plain.metal", stage == "ps" || stage == "cs" ? NativeLod(FsSe(DshFlat.GiantFix(plain).Item1)) : DshFlat.GiantFix(plain).Item1);   // 出包（dsh_batch）才写
+                 ap = AllocProbe.Add("收尾·Save _b / plain", ap);
+@@ -526,11 +528,12 @@ namespace S2A.Dsh
+                 if (j["tf"] is JsonArray tf2) { refl["entry_tf"] = "main0_tf"; refl["tf_strides"] = tf2.Select(e => (object)(e is JsonArray ea && ea.Count > 0 ? (long)ea[0] : 0L)).ToList(); }
+                 if (lay != null) { refl["entry_layer"] = "main0_l"; refl["entry_layer_z"] = "main0_lz"; refl["layer_from"] = lay; }
+                 if (fu != null) { refl["entry_u"] = "main0_u"; refl["u_mask"] = (long)uMask; }
++                if (late) refl["entry_late"] = LATE;
+                 refl["threadgroup_size"] = j["local"]?.DeepClone();
+                 if (stage == "cs") { refl["tensor_mma_abi"] = tensorMma >= 0 ? 1L : 0L; refl["tensor_mma_count"] = (long)tensorMma; }
+                 if (spill != 0) { refl["spill"] = (long)spill; refl["spill_slot"] = (long)SPILL_SLOT; }
+                 refl["c1"] = Convert.ToHexStringLower(c1); refl["notes"] = notes; refl["drv_reads"] = dr; refl["drv_unfillable"] = Unfillable(dr);
+-                var binds = Reflect(stage, src, res);
++                binds ??= Reflect(stage, src, res);
+                 refl["bindings"] = binds;
+                 if (full.Contains(LBN_MARK, StringComparison.Ordinal) && !src.Contains(".sample_compare(", StringComparison.Ordinal))
+                     refl["lb_bias_only"] = true;   // FsLb 只给 sample_compare 生成表后半段的读取；原生偏置时整张表都可用零
+@@ -1597,6 +1600,34 @@ namespace S2A.Dsh
+         internal const string FC_DECL = "constant int S2A_AT [[function_constant(100)]]; constant bool S2A_AT_ON = is_function_constant_defined(S2A_AT); "
+             + "constant bool S2A_MSOFF [[function_constant(101)]]; constant bool S2A_MSOFF_ON = is_function_constant_defined(S2A_MSOFF) ? S2A_MSOFF : false; "
+             + "static inline bool s2a_alpha_pass(int f, float a, float r) { return f == 8 || (f == 2 && a < r) || (f == 3 && a == r) || (f == 4 && a <= r) || (f == 5 && a > r) || (f == 6 && a != r) || (f == 7 && a >= r); }";
++        // ---- 池表提示位不改变片元测试的时机 ----
++        //   经原始内存池表读内存的片元，查表时给宿主记一个「这一项用到了」的位（GlobalToStorage Note 的 AtomicOr，常驻判断靠它）。片元有了写，GPU 就不能在着色前
++        //   剔掉被深度挡住的像素，每一层都跑完整个着色器。游戏自己什么都不写、不丢弃、不写深度 / 模板 / 采样掩码的，main0 声明早测，与没有提示位时硬件的时机一样
++        //   （同 PoolArrays 的整池已读标记、翻译器 S2ANotePoolMarkEarlyTests）。深度在着色前写，着色后才定覆盖的状态（alpha 测试、写满采样掩码、alpha 定覆盖）不能用它：
++        //   另留一个不带早测的入口 main0_late（函数体同 main0，编译时由 Unity.Share 共用），宿主按管线状态选（nvn_mtl.m fs_late）
++        internal const string LATE = "main0_late";
++        static readonly Regex s_hintOr = new(@"\batomic_fetch_or_explicit\(\(device atomic_uint\*\)\(reinterpret_cast<device uint\*>\(as_type<ulong>\(", RegexOptions.CultureInvariant);
++        static readonly Regex s_fsSide = new(@"\batomic_\w+_explicit\b|\[\[\s*(?:depth\(|stencil\b)|access::(?:write|read_write)\b|\braster_order_group\b", RegexOptions.CultureInvariant);
++        static readonly Regex s_fsMain = new(@"^((?:\[\[[^\]]*\]\]\s*)*)fragment main0_out main0\((.*)\)\n\{\n", RegexOptions.Multiline | RegexOptions.CultureInvariant);
++        /// <summary>→ (源码, 是否改了)。改了的：main0 带 early_fragment_tests，后面接一份不带的 main0_late</summary>
++        internal static (string, bool) EarlyHint(string src, List<object> binds)
++        {
++            var bs = binds.OfType<PyDict>().ToList();
++            if (!bs.Any(b => (string)b.GetValueOrDefault("kind") == "gmem_map") || bs.Any(b => b.GetValueOrDefault("rw") is true)) return (src, false);
++            // 剩下的原子只能是提示位；FsAlphaMs 加的那一处丢弃由函数常量开（宿主那时用 main0_late），别的丢弃是着色器自己的
++            if (!s_hintOr.IsMatch(src) || s_fsSide.IsMatch(s_hintOr.Replace(src, "")) || Regex.Matches(src, @"\bdiscard_fragment\b", RegexOptions.CultureInvariant).Count
++                != Regex.Matches(src, @"if \(S2A_AT_ON && [^\n]*\) discard_fragment\(\);", RegexOptions.CultureInvariant).Count) return (src, false);
++            if (Regex.IsMatch(src, @"\[\[\s*sample_mask\s*\]\]", RegexOptions.CultureInvariant)) return (src, false);
++            var m = s_fsMain.Match(src);
++            if (!m.Success || m.Groups[1].Value.Contains("early_fragment_tests", StringComparison.Ordinal)) return (src, false);
++            int close = -1, depth = 1;
++            for (int i = m.Index + m.Length; i < src.Length; i++) { if (src[i] == '{') depth++; else if (src[i] == '}' && --depth == 0) { close = i; break; } }
++            if (close < 0) return (src, false);
++            string entry = src[m.Index..(close + 1)];
++            string copy = string.Concat(entry.AsSpan(0, m.Groups[1].Length), "fragment main0_out " + LATE + "(", entry.AsSpan(m.Groups[2].Index - m.Index));
++            return (string.Concat(src.AsSpan(0, m.Index), "[[early_fragment_tests]] ", entry, "\n\n") + copy + src[(close + 1)..], true);
++        }
++
+         internal const int AREF_SLOT = 30;   // 片元缓冲槽：0 参数块、26 采样模拟表（RED_SLOT）、27 半精度颜色（NVN_HALF_SLOT / GAL_COLOR_ROUND_SLOT）；通用模式片元 28 边框色、29 线宽 / 逻辑运算（gal_internal.h），30 全仓没人用（t_alpha_ms ④ 枚举核）
+         internal static string FsAlphaMs(string src)
+         {
+diff --git a/graphics/tools/direct/dsh/batch/Unity.cs b/graphics/tools/direct/dsh/batch/Unity.cs
+index 5a9e9a80f..17f9c1a80 100644
+--- a/graphics/tools/direct/dsh/batch/Unity.cs
++++ b/graphics/tools/direct/dsh/batch/Unity.cs
+@@ -119,6 +119,7 @@ static class Unity
+     // ================= dmsh_ushare.share =================
+     static readonly Regex SigA = PyRe(@"^((?:\[\[[^\]]*\]\]\s*)*)fragment main0_out main0\((.*)\)\n\{\n", RegexOptions.Multiline);
+     static readonly Regex SigU = PyRe(@"^((?:\[\[[^\]]*\]\]\s*)*)fragment main0_out_u main0_u\((.*)\)\n\{\n", RegexOptions.Multiline);
++    static readonly Regex SigL = PyRe(@"^((?:\[\[[^\]]*\]\]\s*)*)fragment main0_out main0_late\((.*)\)\n\{\n", RegexOptions.Multiline);   // DshCompiler.EarlyHint
+     static readonly Regex RetU = PyRe(@"return (main0_out_u\{[^;]*\});");
+     static readonly Regex G = PyRe(@"\bs2a_g(\d+)\b");
+     static readonly Regex Braces = PyRe(@"//[^\n]*|/\*.*?\*/|""(?:\\.|[^""\\])*""|'(?:\\.|[^'\\])*'|[{}]", RegexOptions.Singleline);
+@@ -180,11 +181,12 @@ static class Unity
+     public static string Share(string msl, out bool shared)
+     {
+         shared = false;
+-        var a0 = FindEntry(msl, SigA); var u0 = FindEntry(msl, SigU);
++        var a0 = FindEntry(msl, SigA); var u0 = FindEntry(msl, SigU); bool late = false;
++        if (u0 is null) { u0 = FindEntry(msl, SigL); late = u0 is not null; }   // main0_late：返回值与 main0 相同，只有入口属性不同
+         if (a0 is not Entry a || u0 is not Entry u || u.Start < a.Close) return msl;
+         string body = msl.Substring(a.BodyStart, a.Close - a.BodyStart), ubody = msl.Substring(u.BodyStart, u.Close - u.BodyStart);
+         var rets = new HashSet<string>(StringComparer.Ordinal);
+-        foreach (Match m in RetU.Matches(ubody)) rets.Add(m.Groups[1].Value);
++        if (late) rets.Add("out"); else foreach (Match m in RetU.Matches(ubody)) rets.Add(m.Groups[1].Value);
+         if (rets.Count != 1 || a.Params != u.Params) return msl;
+         string ret = rets.First();
+         if (Renum(ubody) != Renum(body.Replace("return out;", "return " + ret + ";", StringComparison.Ordinal))) return msl;
+@@ -197,7 +199,8 @@ static class Unity
+         string impl = keep + "static main0_out main0_impl(" + string.Join(", ", plain) + ")\n{\n" + body + "}\n\n";
+         string thin = entryAttr + "fragment main0_out main0(" + a.Params + ")\n{\n    return " + call + ";\n}\n";
+         string uAttr = Attrs(u.Attrs, false);
+-        string thinU = uAttr + "fragment main0_out_u main0_u(" + u.Params + ")\n{\n    main0_out out = " + call + ";\n    return " + ret + ";\n}\n";
++        string thinU = late ? uAttr + "fragment main0_out main0_late(" + u.Params + ")\n{\n    return " + call + ";\n}\n" :
++            uAttr + "fragment main0_out_u main0_u(" + u.Params + ")\n{\n    main0_out out = " + call + ";\n    return " + ret + ";\n}\n";
+         shared = true;
+         return string.Concat(msl.Substring(0, a.Start), impl, thin, msl.Substring(a.Close + 2, u.Start - (a.Close + 2))) + thinU + msl.Substring(u.Close + 2);
+     }
+diff --git a/graphics/tools/direct/tests/dsh_cmp/Fn.cs b/graphics/tools/direct/tests/dsh_cmp/Fn.cs
+index 891bf8c37..710567910 100644
+--- a/graphics/tools/direct/tests/dsh_cmp/Fn.cs
++++ b/graphics/tools/direct/tests/dsh_cmp/Fn.cs
+@@ -71,6 +71,7 @@ static class Fn
+                     "vs_push" => DshCompiler.VsPush(S(0)),
+                     "fs_alpha_ms" => DshCompiler.FsAlphaMs(S(0)),
+                     "fs_fout" => DshCompiler.FsFout(S(0)),
++                    "early_hint" => DshCompiler.EarlyHint(S(0), S(1).Split(',').Select(b => (object)new PyDict { ["kind"] = b.TrimEnd('!'), ["rw"] = b.EndsWith('!') }).ToList()).Item1,   // "gmem_map,sbuf!"：绑定种类，! = 会写
+                     "fs_uvx" => DshCompiler.FsUvx(S(0)),
+                     "fs_lb" => DshCompiler.FsLb(S(0)),
+                     "native_lod" => DshCompiler.NativeLod(S(0)),
+diff --git a/graphics/tools/direct/tests/t_early_hint.py b/graphics/tools/direct/tests/t_early_hint.py
+new file mode 100644
+index 000000000..c0a280b69
+--- /dev/null
++++ b/graphics/tools/direct/tests/t_early_hint.py
+@@ -0,0 +1,44 @@
++#!/usr/bin/env python3
++# 池表提示位不改变片元测试的时机（S2A.Dsh DshCompiler.EarlyHint，graphics/tools/direct/dsh/Dsh.cs，经 dsh_cmp --fn early_hint 调（dshfn.py））。期望按契约手写：
++#   ① 只有提示位这一种写的片元：main0 带 early_fragment_tests，另有不带的 main0_late，函数体相同；再改一次不变
++#   ② 反例逐个原样返回：没有池表 / 有会写的绑定 / 着色器自己丢弃 / 别的原子 / 写深度 / 写模板 / 写采样掩码 / 写图像 / 本来就早测
++#   ③ 合编（Unity.Src）：main0_late 与 main0 共用一份函数体，两个入口都有名字前缀
++#   ④ GPU（t_early_hint_run）：被挡住的像素，main0 不跑（提示位不置）、main0_late 跑；alpha 测试丢掉的像素，main0_late 不写深度（main0 会写——宿主因此不能用它）
++import re, os, subprocess, sys, tempfile
++HERE = os.path.dirname(os.path.abspath(__file__)); R = os.path.abspath(os.path.join(HERE, '../../../..')); sys.path.insert(0, HERE); import dshfn
++sys.path.insert(0, os.path.join(R, 'translator')); import dsh_batch
++OR = 'atomic_fetch_or_explicit((device atomic_uint*)(reinterpret_cast<device uint*>(as_type<ulong>(cb.a))), 1u, memory_order_relaxed)'
++RAW = ('#include <metal_stdlib>\nusing namespace metal;\n\nstruct CB\n{\n    uint2 a;\n    float4 c;\n};\n\nstruct main0_out\n{\n    float4 m_0 [[color(0)]];\n};\n\n'
++       'fragment main0_out main0(constant CB& cb [[buffer(0)]])\n{\n    main0_out out = {};\n    uint _1 = ' + OR + ';\n    out.m_0 = cb.c;\n    return out;\n}\n\n')
++fails = []
++def ck(what, cond):
++    print(('✓ ' if cond else '✗ ') + what)
++    if not cond: fails.append(what)
++SRC = dshfn.fn('fs_alpha_ms', RAW); eh = lambda s, b='gmem_map,sbuf': dshfn.fn('early_hint', s, b)
++a = eh(SRC); body = lambda s, n: s.split(f'fragment main0_out {n}(', 1)[1].split('\n}\n', 1)[0]
++ck('① main0 早测、main0_late 不带', a.count('early_fragment_tests') == 1 and '\n[[early_fragment_tests]] fragment main0_out main0(' in a and '\nfragment main0_out main0_late(' in a)
++ck('① 两个入口参数与函数体相同、就是原来那份', body(a, 'main0') == body(a, 'main0_late') == body(SRC, 'main0'))
++ck('① 再改一次不变', eh(a) == a)
++B = '    out.m_0 = cb.c;\n'; O = '    float4 m_0 [[color(0)]];\n'
++for what, s, b in [('没有池表', SRC, 'sbuf'), ('池表会写（游戏自己写原始内存）', SRC, 'gmem_map!'), ('存储缓冲会写', SRC, 'gmem_map,sbuf!'),
++                   ('自己丢弃', SRC.replace(B, B + '    if (cb.c.x > 2.0) discard_fragment();\n'), None),
++                   ('别的原子', SRC.replace(B, B + '    atomic_fetch_add_explicit((device atomic_uint*)(reinterpret_cast<device uint*>(as_type<ulong>(cb.a))), 1u, memory_order_relaxed);\n'), None),
++                   ('写深度', SRC.replace(O, O + '    float d [[depth(any)]];\n'), None), ('写模板', SRC.replace(O, O + '    uint s [[stencil]];\n'), None),
++                   ('写采样掩码', SRC.replace(O, O + '    uint k [[sample_mask]];\n'), None),
++                   ('写图像', SRC.replace('main0(constant', 'main0(texture2d<float, access::write> t [[texture(0)]], constant'), None),
++                   ('本来就早测', SRC.replace('fragment main0_out', '[[early_fragment_tests]] fragment main0_out'), None)]:
++    assert s != SRC or b; ck('② ' + what + '：不改', eh(s, b or 'gmem_map,sbuf') == s)
++with tempfile.TemporaryDirectory(prefix='t_early_hint_') as td:
++    P = lambda n: os.path.join(td, n); open(P('a.metal'), 'w').write(a)
++    r = subprocess.run([*dsh_batch.get()[0], '--unity', 'src', P('u.metal'), 'aaaaaaaaaaaaaaaa', P('a.metal')], capture_output=True, text=True)
++    if r.returncode: print('✗ dsh_batch --unity src 报错：' + (r.stdout + r.stderr).strip()[-300:]); sys.exit(1)
++    u = open(P('u.metal')).read()
++    ck('③ 函数体只剩一份、两个入口都在', u.count('atomic_fetch_or_explicit(') == 1 and 'saaaaaaaaaaaaaaaa_main0"' in u and 'saaaaaaaaaaaaaaaa_main0_late"' in u and u.count('early_fragment_tests') == 1)
++    AREF = re.search(r'\bAREF_SLOT = (\d+)', open(os.path.join(HERE, '../dsh/Dsh.cs'), encoding='utf-8').read())[1]   # alpha 参考值的槽
++    c = subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', os.path.join(HERE, 't_early_hint_run.m'), '-o', P('run')], capture_output=True, text=True)
++    if c.returncode: print('✗ t_early_hint_run 编不过：' + c.stderr[-300:]); sys.exit(1)
++    for n, pre in (('a.metal', ''), ('u.metal', 'saaaaaaaaaaaaaaaa_')):
++        g = subprocess.run([P('run'), P(n), pre, AREF], capture_output=True, text=True, timeout=60).stdout.split()
++        ck(f'④ {n} 被挡住的像素：main0 不跑、main0_late 跑（{g[:2]}）', g[:2] == ['0', '1'])
++        ck(f'④ {n} alpha 丢掉的像素：main0_late 深度不变、main0 写了深度（{g[2:]}）', g[2:] == ['1.00', '0.25'])
++print('✓ t_early_hint：全过' if not fails else f'✗ t_early_hint：不通 {len(fails)}'); sys.exit(bool(fails))
+diff --git a/graphics/tools/direct/tests/t_early_hint_run.m b/graphics/tools/direct/tests/t_early_hint_run.m
+new file mode 100644
+index 000000000..a47af8065
+--- /dev/null
++++ b/graphics/tools/direct/tests/t_early_hint_run.m
+@@ -0,0 +1,34 @@
++// t_early_hint.py 的 GPU 一侧，用法：t_early_hint_run <.metal> <函数名前缀>。打印四个值：
++//   先把深度清成 0、画 z = 0.25（Less，全被挡住）：main0 / main0_late 有没有置提示位；
++//   再把深度清成 1、画 z = 0.25 且 alpha 测试（S2A_AT = 5，alpha 0 > 参考值 0.5 不成立）全丢：main0_late / main0 之后的深度
++#import <Metal/Metal.h>
++#include <stdio.h>
++int main(int argc, char **argv) { @autoreleasepool {
++    if (argc < 3) return 2;
++    id<MTLDevice> d = MTLCreateSystemDefaultDevice(); MTLCompileOptions *o = [MTLCompileOptions new]; o.languageVersion = MTLLanguageVersion3_1; NSError *e = nil;
++    id<MTLLibrary> L = [d newLibraryWithSource:[NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:nil] options:o error:&e];
++    id<MTLLibrary> V = [d newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nvertex float4 v(uint i [[vertex_id]]) { return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.25, 1.0); }" options:o error:nil];
++    if (!L || !V) { printf("LIB %s\n", e.localizedDescription.UTF8String); return 1; }
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO]; td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModePrivate;
++    id<MTLTexture> c = [d newTextureWithDescriptor:td]; td.pixelFormat = MTLPixelFormatDepth32Float; id<MTLTexture> z = [d newTextureWithDescriptor:td];
++    MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new]; dd.depthCompareFunction = MTLCompareFunctionLess; dd.depthWriteEnabled = YES; id<MTLDepthStencilState> ds = [d newDepthStencilStateWithDescriptor:dd];
++    id<MTLBuffer> hint = [d newBufferWithLength:4 options:MTLResourceStorageModeShared], out = [d newBufferWithLength:4096 * 4 options:MTLResourceStorageModeShared]; id<MTLCommandQueue> q = [d newCommandQueue];
++    struct { uint64_t a, pad; float c[4]; } cb = { hint.gpuAddress, 0, {0, 0, 0, 0} }; float ref = 0.5f;
++    for (int k = 0; k < 4; k++) {
++        int late = k == 1 || k == 2, at = 5; MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new]; if (k >= 2) [cv setConstantValue:&at type:MTLDataTypeInt atIndex:100];
++        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new]; pd.vertexFunction = [V newFunctionWithName:@"v"];
++        pd.fragmentFunction = [L newFunctionWithName:[NSString stringWithFormat:@"%smain0%s", argv[2], late ? "_late" : ""] constantValues:cv error:&e];
++        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
++        id<MTLRenderPipelineState> ps = pd.fragmentFunction ? [d newRenderPipelineStateWithDescriptor:pd error:&e] : nil; if (!ps) { printf("PSO %s\n", e.localizedDescription.UTF8String); return 1; }
++        *(uint32_t *)hint.contents = 0;
++        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor new]; rp.colorAttachments[0].texture = c; rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++        rp.depthAttachment.texture = z; rp.depthAttachment.loadAction = MTLLoadActionClear; rp.depthAttachment.storeAction = MTLStoreActionStore; rp.depthAttachment.clearDepth = k < 2 ? 0 : 1;
++        id<MTLCommandBuffer> b = [q commandBuffer]; id<MTLRenderCommandEncoder> r = [b renderCommandEncoderWithDescriptor:rp];
++        [r setRenderPipelineState:ps]; [r setDepthStencilState:ds]; [r useResource:hint usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageFragment];
++        [r setFragmentBytes:&cb length:sizeof cb atIndex:0]; [r setFragmentBytes:&ref length:4 atIndex:(NSUInteger)atoi(argv[3])]; [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [r endEncoding];
++        id<MTLBlitCommandEncoder> bl = [b blitCommandEncoder]; [bl copyFromTexture:z sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(16, 16, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:4096];
++        [bl endEncoding]; [b commit]; [b waitUntilCompleted]; if (b.error) { printf("GPU %s\n", b.error.localizedDescription.UTF8String); return 1; }
++        if (k < 2) printf("%u ", *(uint32_t *)hint.contents); else printf("%.2f ", *(float *)out.contents);
++    }
++    printf("\n"); return 0;
++}}
+diff --git a/translator/xlate_affected.tsv b/translator/xlate_affected.tsv
+index b24e3c2e7..f6a19b268 100644
+--- a/translator/xlate_affected.tsv
++++ b/translator/xlate_affected.tsv
+@@ -35548,3 +35548,395 @@ release	0.8.4	579a14b5ebaf1673
+ release	0.8.5	579a14b5ebaf1673
+ step	579a14b5ebaf1673	75e958ddaddc918b	1	BGRA8 家族存储图像按 RGBA8 视图访问（#2662，#3359 接手）：翻译器新增 TextureFormat.Bgra8Unorm 与可选查询 QueryS2AStorageImageFormat（缺省 Unknown，只有安卓直连 DirectGpuAccessor 对 BGRA8 家族事实答 Bgra8Unorm），存储图像声明 Rgba8、imageLoad 后 / imageStore 前互换 R/B。苹果侧 1 款 11521 键新旧各翻一遍（xlate_affected_gen，比的是 Metal 产物），变了 0 键；安卓 SPIR-V 端没扫（工具只比 Metal），安卓影响靠 DirectCompiler 用例、t_nvn_replay、Vulkan 层用例与作者 Adreno 730 真机字节序验证
+ step	75e958ddaddc918b	360eb36b6caee56f	1	直连编译 SPIR-V 生成池扩至 8、复用反射 / 档案 / NativeAOT 输入缓冲（#3369 接手）：只改生成调度与缓冲复用，不改译出内容。苹果侧 1 款 11521 键新旧各翻一遍（xlate_affected_gen，比的是 Metal 产物），变了 0 键；安卓 SPIR-V 端没扫（工具只比 Metal），安卓侧靠 DirectCompiler 用例
++step	360eb36b6caee56f	f278826df7767a35	1	只写池表提示位的片元声明早测，另留不带早测的 main0_late 给着色后才定覆盖的管线；收益是被深度挡住的像素不再跑片元（1 款 41984 键新旧各翻一遍，变了 391 键）
++key	f278826df7767a35	0031a09ed3ba70c9	mac,ios
++key	f278826df7767a35	013cc33eacb1280b	mac,ios
++key	f278826df7767a35	01ef78494fb3079b	mac,ios
++key	f278826df7767a35	0254ceb39c75cd7d	mac,ios
++key	f278826df7767a35	025a4ed9bb7f30ce	mac,ios
++key	f278826df7767a35	02b081bb93183ec4	mac,ios
++key	f278826df7767a35	047f50da750c046a	mac,ios
++key	f278826df7767a35	04dbca442c8cfe79	mac,ios
++key	f278826df7767a35	04edca03554240fb	mac,ios
++key	f278826df7767a35	051f26274d8643b8	mac,ios
++key	f278826df7767a35	0600ff04e9123557	mac,ios
++key	f278826df7767a35	066d05bac7bc3b64	mac,ios
++key	f278826df7767a35	067a2c5a4562475a	mac,ios
++key	f278826df7767a35	06ae15fce0976c32	mac,ios
++key	f278826df7767a35	06c6309614bcdef5	mac,ios
++key	f278826df7767a35	07fcbe71772c0e4e	mac,ios
++key	f278826df7767a35	0830e6e678a4e7f7	mac,ios
++key	f278826df7767a35	08826c6ded76b335	mac,ios
++key	f278826df7767a35	0ae76d4028d61415	mac,ios
++key	f278826df7767a35	0c28f7ca7b12d77f	mac,ios
++key	f278826df7767a35	0de23cfe06cb57a2	mac,ios
++key	f278826df7767a35	0e312699bc44e4dd	mac,ios
++key	f278826df7767a35	0e37164daf9a9cf3	mac,ios
++key	f278826df7767a35	0ea2bafdff005938	mac,ios
++key	f278826df7767a35	0f3e35c960b9b7f9	mac,ios
++key	f278826df7767a35	11a0e5585c4f09a6	mac,ios
++key	f278826df7767a35	11c826b7c1901f9c	mac,ios
++key	f278826df7767a35	122c3317bfbe65dc	mac,ios
++key	f278826df7767a35	12d84ac1c9cffd7b	mac,ios
++key	f278826df7767a35	13f66ee81b946957	mac,ios
++key	f278826df7767a35	1416a927da02fe4e	mac,ios
++key	f278826df7767a35	143813b1b350ce6d	mac,ios
++key	f278826df7767a35	15ecdf50675ec051	mac,ios
++key	f278826df7767a35	165020187d164216	mac,ios
++key	f278826df7767a35	18922acbc7d7c20a	mac,ios
++key	f278826df7767a35	192c091139ee929a	mac,ios
++key	f278826df7767a35	1a12af4bc148b72d	mac,ios
++key	f278826df7767a35	1ab67010f3459658	mac,ios
++key	f278826df7767a35	1b559ca80a80f2cd	mac,ios
++key	f278826df7767a35	1c4f283f23617526	mac,ios
++key	f278826df7767a35	2269f55bc6af0577	mac,ios
++key	f278826df7767a35	2280af3dd76c5f3b	mac,ios
++key	f278826df7767a35	229848954053119f	mac,ios
++key	f278826df7767a35	2338464b2bc1b8bd	mac,ios
++key	f278826df7767a35	2498bee9313b3832	mac,ios
++key	f278826df7767a35	24d371d1508de1d1	mac,ios
++key	f278826df7767a35	25896fb4e0e71aa9	mac,ios
++key	f278826df7767a35	26e7ac9b712d9b5b	mac,ios
++key	f278826df7767a35	27af054bb030a00c	mac,ios
++key	f278826df7767a35	27f27acc3fd0cdad	mac,ios
++key	f278826df7767a35	29427e51ee5af2a5	mac,ios
++key	f278826df7767a35	2a010624058bf8c2	mac,ios
++key	f278826df7767a35	2a4cd548641b73d4	mac,ios
++key	f278826df7767a35	2a63f6868230d420	mac,ios
++key	f278826df7767a35	2ac9cdd3f6fa5a0d	mac,ios
++key	f278826df7767a35	2adea71febcbd721	mac,ios
++key	f278826df7767a35	2b50a711b21af51b	mac,ios
++key	f278826df7767a35	2be3725449ecc387	mac,ios
++key	f278826df7767a35	2d22390daa2d38b2	mac,ios
++key	f278826df7767a35	2d7ae74099390121	mac,ios
++key	f278826df7767a35	2da6bf89642c3900	mac,ios
++key	f278826df7767a35	3003b49ebf09da7b	mac,ios
++key	f278826df7767a35	301f8cba384d9cb5	mac,ios
++key	f278826df7767a35	30227814400a8e82	mac,ios
++key	f278826df7767a35	30cda4853c8ff7ec	mac,ios
++key	f278826df7767a35	316c9bb2adfe0d26	mac,ios
++key	f278826df7767a35	31e7323a270d40b7	mac,ios
++key	f278826df7767a35	3252ef150d7e47ea	mac,ios
++key	f278826df7767a35	3259145afcdbd5be	mac,ios
++key	f278826df7767a35	339fbf89e2c680ee	mac,ios
++key	f278826df7767a35	3415336b19dcc5c0	mac,ios
++key	f278826df7767a35	35c65427631deeb5	mac,ios
++key	f278826df7767a35	360ed020a3a7a142	mac,ios
++key	f278826df7767a35	364371cf619ea3b2	mac,ios
++key	f278826df7767a35	3791620437345f5f	mac,ios
++key	f278826df7767a35	37e43436a11b2a32	mac,ios
++key	f278826df7767a35	383a3b060d0ed9fc	mac,ios
++key	f278826df7767a35	388e2d3670d11e35	mac,ios
++key	f278826df7767a35	3a1b0f6243ff554b	mac,ios
++key	f278826df7767a35	3b4644c6bafc6973	mac,ios
++key	f278826df7767a35	3bff6462b5bdc7b1	mac,ios
++key	f278826df7767a35	3c60bf4dd0deb215	mac,ios
++key	f278826df7767a35	3db6de4ea7604662	mac,ios
++key	f278826df7767a35	3e6d77c0b0231b9d	mac,ios
++key	f278826df7767a35	3f0d0faef949b85e	mac,ios
++key	f278826df7767a35	3f3345ea6bc2ccff	mac,ios
++key	f278826df7767a35	3fbcb3a47c5c4907	mac,ios
++key	f278826df7767a35	3fc2e25ce874cba3	mac,ios
++key	f278826df7767a35	403e243bb86ba9c6	mac,ios
++key	f278826df7767a35	4092f8054b2b85e4	mac,ios
++key	f278826df7767a35	41509ff80b2da392	mac,ios
++key	f278826df7767a35	417034581cbbaf35	mac,ios
++key	f278826df7767a35	43373b4896cffa27	mac,ios
++key	f278826df7767a35	4358f101c1a62864	mac,ios
++key	f278826df7767a35	4364b2f69475b374	mac,ios
++key	f278826df7767a35	43755ffab6dcd1bc	mac,ios
++key	f278826df7767a35	43d81ed8b723941f	mac,ios
++key	f278826df7767a35	460e4fd72688cc45	mac,ios
++key	f278826df7767a35	4618b4ede8d4986c	mac,ios
++key	f278826df7767a35	47130908553a266f	mac,ios
++key	f278826df7767a35	48b09016ef6abd4f	mac,ios
++key	f278826df7767a35	48c2527a0c6f8f56	mac,ios
++key	f278826df7767a35	490245c684557579	mac,ios
++key	f278826df7767a35	4934cfebd003f7c6	mac,ios
++key	f278826df7767a35	497c5df914e8e82f	mac,ios
++key	f278826df7767a35	49f4186f985dfc7f	mac,ios
++key	f278826df7767a35	4c162092daa3a710	mac,ios
++key	f278826df7767a35	4c3c88eca9f46c8f	mac,ios
++key	f278826df7767a35	4c88c20f415c2531	mac,ios
++key	f278826df7767a35	4d084bf30bd37291	mac,ios
++key	f278826df7767a35	4d191daffcf54955	mac,ios
++key	f278826df7767a35	4d84b33e505c23ab	mac,ios
++key	f278826df7767a35	4e7fbb603786071d	mac,ios
++key	f278826df7767a35	4eaf8b67a6d5e3b3	mac,ios
++key	f278826df7767a35	4f8bbb0845c0303c	mac,ios
++key	f278826df7767a35	506cced6ea93bada	mac,ios
++key	f278826df7767a35	50c747032ed76014	mac,ios
++key	f278826df7767a35	51147e2c96cf76e4	mac,ios
++key	f278826df7767a35	54105b7154a49446	mac,ios
++key	f278826df7767a35	55cc62ba78107c48	mac,ios
++key	f278826df7767a35	5793027059dfb404	mac,ios
++key	f278826df7767a35	57a53ce0dfe3bbd6	mac,ios
++key	f278826df7767a35	57bd7b4a985b6f99	mac,ios
++key	f278826df7767a35	57de6ef69b7cc2b5	mac,ios
++key	f278826df7767a35	585fe7a16da573e1	mac,ios
++key	f278826df7767a35	586ac68913f3d108	mac,ios
++key	f278826df7767a35	587b2f596f6d9408	mac,ios
++key	f278826df7767a35	5aa8d136f19d2007	mac,ios
++key	f278826df7767a35	5b575b218998b0dc	mac,ios
++key	f278826df7767a35	5c1d4ec8298865c1	mac,ios
++key	f278826df7767a35	5e4c08827efae2b3	mac,ios
++key	f278826df7767a35	5f16f8a627078f35	mac,ios
++key	f278826df7767a35	5f2efec137c4b046	mac,ios
++key	f278826df7767a35	5f6127d9b559bf24	mac,ios
++key	f278826df7767a35	5f978d9e58c4e68e	mac,ios
++key	f278826df7767a35	6075ab6a96759536	mac,ios
++key	f278826df7767a35	60cb39e245bdff77	mac,ios
++key	f278826df7767a35	61bcfeeacc8bbc90	mac,ios
++key	f278826df7767a35	62021e7ad363a6c5	mac,ios
++key	f278826df7767a35	62f3ea00b3cfb834	mac,ios
++key	f278826df7767a35	63d13494e44af001	mac,ios
++key	f278826df7767a35	648b441ff67e416b	mac,ios
++key	f278826df7767a35	65489e798155c616	mac,ios
++key	f278826df7767a35	66135b77392ae6e4	mac,ios
++key	f278826df7767a35	662e9dcf9e6dbbae	mac,ios
++key	f278826df7767a35	66ac499a8c1283b6	mac,ios
++key	f278826df7767a35	676e4a2d5c13bd8e	mac,ios
++key	f278826df7767a35	6826d32070e9de66	mac,ios
++key	f278826df7767a35	696ba8b579430332	mac,ios
++key	f278826df7767a35	6a1c18a29a7649f2	mac,ios
++key	f278826df7767a35	6a9a0153a4c1aee6	mac,ios
++key	f278826df7767a35	6a9b8001c1b502ba	mac,ios
++key	f278826df7767a35	6d6431791a99c939	mac,ios
++key	f278826df7767a35	6ed559e697b475b8	mac,ios
++key	f278826df7767a35	6f550e58d202e6b9	mac,ios
++key	f278826df7767a35	6f5b231ee7e13aab	mac,ios
++key	f278826df7767a35	6f7605ae703615be	mac,ios
++key	f278826df7767a35	70d086230b878509	mac,ios
++key	f278826df7767a35	70fe596d15f00d08	mac,ios
++key	f278826df7767a35	713100084219b70e	mac,ios
++key	f278826df7767a35	715de30dd066328b	mac,ios
++key	f278826df7767a35	72de44964a5562b5	mac,ios
++key	f278826df7767a35	736063ebfb8628a5	mac,ios
++key	f278826df7767a35	758d5c1e6e1cb974	mac,ios
++key	f278826df7767a35	77081248c59b8419	mac,ios
++key	f278826df7767a35	7744708672642707	mac,ios
++key	f278826df7767a35	77ab697eb9b4c1d5	mac,ios
++key	f278826df7767a35	77db548d7e77a852	mac,ios
++key	f278826df7767a35	780f4580d0fdd0d2	mac,ios
++key	f278826df7767a35	78b835ce4ad27be0	mac,ios
++key	f278826df7767a35	78c01360cd5c03aa	mac,ios
++key	f278826df7767a35	7ace878d17d434b9	mac,ios
++key	f278826df7767a35	7ae165b00188dfd9	mac,ios
++key	f278826df7767a35	7b3725b59c31f5b4	mac,ios
++key	f278826df7767a35	7b47d1df8056efce	mac,ios
++key	f278826df7767a35	7b607ac826b6e69f	mac,ios
++key	f278826df7767a35	7c670baf005425c9	mac,ios
++key	f278826df7767a35	7cb09bb6ce0caaf3	mac,ios
++key	f278826df7767a35	7e3ff8cea94af920	mac,ios
++key	f278826df7767a35	7e5ebaafb9f128f9	mac,ios
++key	f278826df7767a35	7f6255af667f5da2	mac,ios
++key	f278826df7767a35	7fc85c8ecc8a3986	mac,ios
++key	f278826df7767a35	8134588fa468d660	mac,ios
++key	f278826df7767a35	81777a92ec9f61df	mac,ios
++key	f278826df7767a35	81c7cb0acda96a06	mac,ios
++key	f278826df7767a35	8212890025d3506d	mac,ios
++key	f278826df7767a35	8245d084783b7d71	mac,ios
++key	f278826df7767a35	828594898ff6b079	mac,ios
++key	f278826df7767a35	83053ad248e38e86	mac,ios
++key	f278826df7767a35	857cea0e5e1b2c36	mac,ios
++key	f278826df7767a35	85c22fc87f18e063	mac,ios
++key	f278826df7767a35	8660b1c863898e84	mac,ios
++key	f278826df7767a35	86bc5a51cca4b1aa	mac,ios
++key	f278826df7767a35	86cafbe6866d9c32	mac,ios
++key	f278826df7767a35	873535613bf1f4f6	mac,ios
++key	f278826df7767a35	878469d9f0dd5359	mac,ios
++key	f278826df7767a35	8795035014545f1c	mac,ios
++key	f278826df7767a35	88d0a485c4053c81	mac,ios
++key	f278826df7767a35	8949749053190a10	mac,ios
++key	f278826df7767a35	8b283b02b6406a54	mac,ios
++key	f278826df7767a35	8b61c9f4f89a0b5f	mac,ios
++key	f278826df7767a35	8ba3c39865ad4d08	mac,ios
++key	f278826df7767a35	8c1b6cf09953e5dc	mac,ios
++key	f278826df7767a35	8c6ed6edddae9d33	mac,ios
++key	f278826df7767a35	8cd07865ca876033	mac,ios
++key	f278826df7767a35	8ce845fb2d106f98	mac,ios
++key	f278826df7767a35	8d6119c09074fdc3	mac,ios
++key	f278826df7767a35	8dab6df6f50860ff	mac,ios
++key	f278826df7767a35	92a5f760d574ac65	mac,ios
++key	f278826df7767a35	931c75179197e08a	mac,ios
++key	f278826df7767a35	9361ceef5e7beff6	mac,ios
++key	f278826df7767a35	945414de19147628	mac,ios
++key	f278826df7767a35	947b7d3d32dc26e3	mac,ios
++key	f278826df7767a35	94db595b151869fc	mac,ios
++key	f278826df7767a35	94dd994fc50f3b06	mac,ios
++key	f278826df7767a35	9502012ef6707df3	mac,ios
++key	f278826df7767a35	9504353ee1ecda15	mac,ios
++key	f278826df7767a35	9518bf35770d3f11	mac,ios
++key	f278826df7767a35	9615bc429070164f	mac,ios
++key	f278826df7767a35	987b45ce49244ae5	mac,ios
++key	f278826df7767a35	98ca6566e11e58d6	mac,ios
++key	f278826df7767a35	9943fb0187c88015	mac,ios
++key	f278826df7767a35	9945055d15c2d680	mac,ios
++key	f278826df7767a35	9950764104b0e434	mac,ios
++key	f278826df7767a35	9a24802b8a9206af	mac,ios
++key	f278826df7767a35	9a6dfd6b82a98df7	mac,ios
++key	f278826df7767a35	9a7d5b71bd181d34	mac,ios
++key	f278826df7767a35	9abac079bfa10085	mac,ios
++key	f278826df7767a35	9b5c2c99beff1883	mac,ios
++key	f278826df7767a35	9c084f2a0ce3a790	mac,ios
++key	f278826df7767a35	9c941f3291d40bc2	mac,ios
++key	f278826df7767a35	9d6460d67a518bd0	mac,ios
++key	f278826df7767a35	9e3474cd941f50e2	mac,ios
++key	f278826df7767a35	9e945f93793a0077	mac,ios
++key	f278826df7767a35	9fc4638a0d592913	mac,ios
++key	f278826df7767a35	a06cdd295944f6ff	mac,ios
++key	f278826df7767a35	a1191b5ff1c0c94d	mac,ios
++key	f278826df7767a35	a1cd090ea8811f87	mac,ios
++key	f278826df7767a35	a29a45e19b8583be	mac,ios
++key	f278826df7767a35	a4e3e1b3e922789a	mac,ios
++key	f278826df7767a35	a54006ab9d92cd24	mac,ios
++key	f278826df7767a35	a5441c5aea18fd25	mac,ios
++key	f278826df7767a35	a5fa737221395e75	mac,ios
++key	f278826df7767a35	a6ccb2c8f732b698	mac,ios
++key	f278826df7767a35	a6e3d477f57d0018	mac,ios
++key	f278826df7767a35	a6f617d223bf6112	mac,ios
++key	f278826df7767a35	a7de72559c75dc45	mac,ios
++key	f278826df7767a35	a85850192716df43	mac,ios
++key	f278826df7767a35	a94cc3a4de0bf4ef	mac,ios
++key	f278826df7767a35	aa5ff2340107d0aa	mac,ios
++key	f278826df7767a35	aade38f26fccfe4c	mac,ios
++key	f278826df7767a35	ab9540146bc1d80b	mac,ios
++key	f278826df7767a35	ad3f668c3e5bca0e	mac,ios
++key	f278826df7767a35	adef279dfb6b8441	mac,ios
++key	f278826df7767a35	aee054887d620a3a	mac,ios
++key	f278826df7767a35	af437841bc8373c1	mac,ios
++key	f278826df7767a35	af8ad218a09aef13	mac,ios
++key	f278826df7767a35	afad886f297d309c	mac,ios
++key	f278826df7767a35	afe35ea5cfdb52bc	mac,ios
++key	f278826df7767a35	b05623e77bf44be5	mac,ios
++key	f278826df7767a35	b0908287f048a881	mac,ios
++key	f278826df7767a35	b0ae758829aa620e	mac,ios
++key	f278826df7767a35	b0d5697a7817e1eb	mac,ios
++key	f278826df7767a35	b1745eabfaf66fa6	mac,ios
++key	f278826df7767a35	b34e285a2dbe5028	mac,ios
++key	f278826df7767a35	b3df3fcdff35eaa8	mac,ios
++key	f278826df7767a35	b3f486dca8f9dc5b	mac,ios
++key	f278826df7767a35	b4511f5da34c1726	mac,ios
++key	f278826df7767a35	b498f97a6851479d	mac,ios
++key	f278826df7767a35	b4e53ac0f08def4a	mac,ios
++key	f278826df7767a35	b629c971f5b2c503	mac,ios
++key	f278826df7767a35	b643b7a1086a77b4	mac,ios
++key	f278826df7767a35	b678da0ac9083f66	mac,ios
++key	f278826df7767a35	b6960678a31224d1	mac,ios
++key	f278826df7767a35	b6b497ac0c22c60d	mac,ios
++key	f278826df7767a35	b773d67c4f754763	mac,ios
++key	f278826df7767a35	b781d99de6b9a8e5	mac,ios
++key	f278826df7767a35	b82148b561ff9d6d	mac,ios
++key	f278826df7767a35	b97b26fa82787b82	mac,ios
++key	f278826df7767a35	bc54ac651ab6e201	mac,ios
++key	f278826df7767a35	bd16a3a2d5817c36	mac,ios
++key	f278826df7767a35	bd8eef03c33b79f3	mac,ios
++key	f278826df7767a35	bda6e014737015e2	mac,ios
++key	f278826df7767a35	bdb5d21b3f4f4d76	mac,ios
++key	f278826df7767a35	bdb745efc393f807	mac,ios
++key	f278826df7767a35	be21be0661e50dc6	mac,ios
++key	f278826df7767a35	be40f73c6e5e1251	mac,ios
++key	f278826df7767a35	be66c8abb624de7c	mac,ios
++key	f278826df7767a35	bf208d453b1f21c2	mac,ios
++key	f278826df7767a35	bfd447a721beb361	mac,ios
++key	f278826df7767a35	c003aef78886b4c4	mac,ios
++key	f278826df7767a35	c03bd26805300aa1	mac,ios
++key	f278826df7767a35	c0422f845006427f	mac,ios
++key	f278826df7767a35	c0571d0d46ff43a8	mac,ios
++key	f278826df7767a35	c16723bd0704b78c	mac,ios
++key	f278826df7767a35	c1fad06e8622c1e0	mac,ios
++key	f278826df7767a35	c399f887ddf2e415	mac,ios
++key	f278826df7767a35	c3c03d03ab1fba5d	mac,ios
++key	f278826df7767a35	c3febfcb1778db20	mac,ios
++key	f278826df7767a35	c42335241613afdc	mac,ios
++key	f278826df7767a35	c42ee4fcd497871e	mac,ios
++key	f278826df7767a35	c44838a2b4abfc51	mac,ios
++key	f278826df7767a35	c553241806c8ed6a	mac,ios
++key	f278826df7767a35	c634a8e35a628537	mac,ios
++key	f278826df7767a35	c73b4344793fb244	mac,ios
++key	f278826df7767a35	c934f62050eee829	mac,ios
++key	f278826df7767a35	c942429decb8133e	mac,ios
++key	f278826df7767a35	ca22df727e5e33ab	mac,ios
++key	f278826df7767a35	cab3a8da5fdc6284	mac,ios
++key	f278826df7767a35	caf732104dccd3ba	mac,ios
++key	f278826df7767a35	cb1a298b201e9d9c	mac,ios
++key	f278826df7767a35	cbb5a652ed5f4e58	mac,ios
++key	f278826df7767a35	cbea77eb1a4751e6	mac,ios
++key	f278826df7767a35	cc21aabbb40ec740	mac,ios
++key	f278826df7767a35	ccde28d20bbe5c38	mac,ios
++key	f278826df7767a35	cce9d62deda29a6f	mac,ios
++key	f278826df7767a35	cd50814288f98c0b	mac,ios
++key	f278826df7767a35	cd77778430a0fb5b	mac,ios
++key	f278826df7767a35	cd7aa3bdea6e5b9e	mac,ios
++key	f278826df7767a35	d059f5bb31e58d78	mac,ios
++key	f278826df7767a35	d273b6808a848b07	mac,ios
++key	f278826df7767a35	d45a73b35e3e7607	mac,ios
++key	f278826df7767a35	d6b8b750d6f8dbdd	mac,ios
++key	f278826df7767a35	d79cf2c46b3f84ab	mac,ios
++key	f278826df7767a35	d7a9e65196007d6b	mac,ios
++key	f278826df7767a35	d7bcf30270084633	mac,ios
++key	f278826df7767a35	d7c9c1c09574843c	mac,ios
++key	f278826df7767a35	d84819f6bae1bc94	mac,ios
++key	f278826df7767a35	d94230c38c203ace	mac,ios
++key	f278826df7767a35	d9c68904d8db7dc2	mac,ios
++key	f278826df7767a35	db757d41255b37a9	mac,ios
++key	f278826df7767a35	dba76e6362b93663	mac,ios
++key	f278826df7767a35	dbb6c89e3498a0ce	mac,ios
++key	f278826df7767a35	dbd7729512361cc6	mac,ios
++key	f278826df7767a35	dc0e33f3b5922d58	mac,ios
++key	f278826df7767a35	dc52d679d54b56a2	mac,ios
++key	f278826df7767a35	dceb2fdfe82cdd77	mac,ios
++key	f278826df7767a35	dd91aa2b8a81b940	mac,ios
++key	f278826df7767a35	dd93d7d7e7d87771	mac,ios
++key	f278826df7767a35	ded70550e9d42c24	mac,ios
++key	f278826df7767a35	df5019886779015d	mac,ios
++key	f278826df7767a35	dfcf2274781b8ad3	mac,ios
++key	f278826df7767a35	dfcf40167a05b519	mac,ios
++key	f278826df7767a35	e0d29f7bb70bea29	mac,ios
++key	f278826df7767a35	e123092a6c6bc76c	mac,ios
++key	f278826df7767a35	e14d6e62543d773e	mac,ios
++key	f278826df7767a35	e24806f45976e926	mac,ios
++key	f278826df7767a35	e2bf77efc849fe5e	mac,ios
++key	f278826df7767a35	e3930b248e3e4bee	mac,ios
++key	f278826df7767a35	e427a7133c58c5c3	mac,ios
++key	f278826df7767a35	e442f0d2df57b5b8	mac,ios
++key	f278826df7767a35	e4500e95aa76e2a2	mac,ios
++key	f278826df7767a35	e45bc60df36b5f96	mac,ios
++key	f278826df7767a35	e46c8449af9f207a	mac,ios
++key	f278826df7767a35	e6475ac2568c8d88	mac,ios
++key	f278826df7767a35	e67f2be825c2d489	mac,ios
++key	f278826df7767a35	e77fdf18537cf4d6	mac,ios
++key	f278826df7767a35	e80fa6ab23ba2b92	mac,ios
++key	f278826df7767a35	e87e741f4ca9b72b	mac,ios
++key	f278826df7767a35	eb3bb196a9b383c9	mac,ios
++key	f278826df7767a35	ebdfcc9701a2cf64	mac,ios
++key	f278826df7767a35	ec7a10477ffb824a	mac,ios
++key	f278826df7767a35	eddddfbc81be632c	mac,ios
++key	f278826df7767a35	eea8ef4e5d1d237f	mac,ios
++key	f278826df7767a35	f02147580270cd8c	mac,ios
++key	f278826df7767a35	f130c6ba5feb9d5a	mac,ios
++key	f278826df7767a35	f26b507104f284d0	mac,ios
++key	f278826df7767a35	f2c881ed2b7fed0c	mac,ios
++key	f278826df7767a35	f47d375e573b2cc1	mac,ios
++key	f278826df7767a35	f6e8887e76f18809	mac,ios
++key	f278826df7767a35	f7834d04b475705a	mac,ios
++key	f278826df7767a35	f78dfc923b5861fa	mac,ios
++key	f278826df7767a35	f7fa59ca265e3ffa	mac,ios
++key	f278826df7767a35	f86bd1e6c6fac185	mac,ios
++key	f278826df7767a35	f8d337ae3eeac428	mac,ios
++key	f278826df7767a35	f8e5a2049583ab18	mac,ios
++key	f278826df7767a35	f98862e30c163c28	mac,ios
++key	f278826df7767a35	f989543927f48408	mac,ios
++key	f278826df7767a35	fa5f8e4621cf0c8b	mac,ios
++key	f278826df7767a35	fa65de782280ae61	mac,ios
++key	f278826df7767a35	fa8ccbc9e2c20a5f	mac,ios
++key	f278826df7767a35	fb02bed2231ad027	mac,ios
++key	f278826df7767a35	fb3c49cf8311f29a	mac,ios
++key	f278826df7767a35	fb508b93685a8f2f	mac,ios
++key	f278826df7767a35	fbbeaef1068dd0bc	mac,ios
++key	f278826df7767a35	fc18717ea8b0a8a1	mac,ios
++key	f278826df7767a35	fd7072dce94a1cf8	mac,ios
++key	f278826df7767a35	fd9f562a215a2cbf	mac,ios
++key	f278826df7767a35	fe60db5c0bb4577c	mac,ios
++key	f278826df7767a35	fef9ca847c666ed6	mac,ios
++key	f278826df7767a35	ff618138ee2223ba	mac,ios

@@ -1,0 +1,51 @@
+#!/bin/bash
+# Copyright 2027 S2Arm contributors
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+src=$(cd "$here/../.." && pwd)
+D=${S2A_ARCHIVE:-"$HOME/S2Arm-2026-12-29/refresh"}
+res="$HOME/Applications/S2Arm.app/Contents/Resources"
+policy='(version 1)(allow default)(deny network*)'
+if [ "${1:-}" = gui ]; then
+  mkdir -p "$D/deps/patches"
+  export S2A_PATCH_SNAPSHOT="$D/deps/patches-v3.tar" S2A_PATCH_BASE="$D/deps/patches"
+  exec /usr/bin/sandbox-exec -p "$policy" "$res/../MacOS/S2ArmApple" "--data-root=$HOME/Library/Application Support/S2ArmOffline/Launcher"
+fi
+export DOTNET_ROOT="$HOME/NX-port-preservation/toolchain/dotnet" S2A_DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+export PATH="$D/env/bin:$DOTNET_ROOT:/usr/bin:/bin:/usr/sbin:/sbin:$res/Runtime/bin"
+export S2A_BUILD_CACHE="$D/deps" S2A_REWRITER_DEPS="$D/deps/rewriter-deps" RestoreSources="$D/deps/nuget"
+export DOTNET_EnableDiagnostics=0 DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE=1 NuGetAudit=false
+case "${1:-}" in
+ build|test|regress)
+    mode=$1
+    shift
+    if [ "${1:-}" != '__inside' ]; then
+       /usr/bin/sandbox-exec -p "$policy(allow network* (local unix-socket)(remote unix-socket))" "$here/kit" "$mode" __inside
+       if [ "$mode" != build ]; then python3 "$here/smoke.py"; fi
+       if [ "$mode" = regress ] && [ "$#" -gt 0 ]; then
+           python3 "$here/offline.py" export "$1" "$2" --host "$src/build/OfflineHost/S2ArmGame.app"
+           python3 "$here/offline.py" probe "$2"
+       fi
+       exit 0
+    fi
+    cd "$src"
+    if [ "$mode" != test ]; then
+        dotnet build graphics/tools/direct/dsh/batch/dsh_batch.csproj -c Release -m:1 -nodeReuse:false -p:UseSharedCompilation=false -o build/OfflineHost/dsh_batch
+        make -j4 host S2A_CS=1 S2A_MAC_FRONTEND=1 S2A_DAV1D=1 S2A_VPX=1
+        python3 "$here/stage.py" "$res/Engine/Binaries/S2ArmGame.app"
+    fi
+    if [ "$mode" != build ]; then
+        bash tools/doctor.sh
+        make native-test-mac_rumble native-test-hid_generic native-test-joycon1_replay \
+          native-test-nvn_feedback_snapshot native-test-nvn_dsnap_slots native-test-nvn_rt_dup \
+          native-test-nvn_sd_cap native-test-nvn_session_reset native-test-nvn_size_abi
+        python3 graphics/tools/direct/tests/t_pool_loop.py
+        python3 graphics/tools/direct/tests/t_early_hint.py
+        bash tests/xlate_affected_test.sh
+        # The bundled launcher applies its own sandbox, so test it in the outer shell.
+    fi
+    ;;
+ smoke) exec python3 "$here/smoke.py" ;;
+ *) exec python3 "$here/offline.py" "$@" ;;
+esac
